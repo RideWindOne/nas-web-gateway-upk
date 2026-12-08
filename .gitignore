@@ -8,3 +8,6 @@ rootfs_arm64/app/app_serv
 rootfs_amd64/app/app_serv
 
 .DS_Store
+
+port-mode/rootfs_*/app/app_serv
+port-mode/build_dir/

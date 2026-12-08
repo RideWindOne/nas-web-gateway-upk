@@ -49,3 +49,16 @@ https://raw.githubusercontent.com/RideWindOne/kmodloader-upk/main/apps.json
 - **`proxy_path` 必须是真实前缀（`/api`）**：写成 `/` 会生成 `location ~ ^//`，什么都匹配不到；静态页面由网关直发，代理挂 `/api`。
 - **Service Worker 转发层**：飞牛的 SPA 会走 `location.href = '/login?redirect_uri=...'`、`import('/assets/xx.js')` 这类绕过注入 hook 的路径，靠 SW 把干净路径透明转成 `/api/p/<seg>/...` 才稳。
 - **seg 携带 UA 意图**：base64 里以 `d|` 为前缀表示「按电脑 UA 请求」，页面里所有改写出的子资源地址都继承同一个 seg，所以单个网页应用勾选「访问电脑版」后整站一致。
+
+## 端口模式变体（`port-mode/`）
+
+同一套代码的另一种安装形态：不设 `proxy_path`，改用 `dynamic_port` + `open_type: tab`，
+桌面图标直连应用端口，请求是干净的根路径（和 Docker 形态一致）。
+
+- `port-mode/project.yaml`：`app_id: com.ridewind.naswebgateway.port`，显示名「内网浏览器(端口模式)」
+- `port-mode/backend/`：当前版本的 Go 源码（含 `assets/inject.tpl.js` 等嵌入资源）
+- `port-mode/rootfs_common/www/`：当前前端，自带两个默认应用（光猫 / 路由器）
+- 打包：`cd port-mode && UGCLI=/path/to/ugcli ./build.sh <build号>`
+
+产物命名 `{arch}_nasync_com.ridewind.naswebgateway.port_<版本>.<build>.upk`，
+二进制和 `build_dir/` 已在 `.gitignore` 中排除，成品走 Release。
