@@ -50,6 +50,15 @@ https://raw.githubusercontent.com/RideWindOne/kmodloader-upk/main/apps.json
 - **Service Worker 转发层**：飞牛的 SPA 会走 `location.href = '/login?redirect_uri=...'`、`import('/assets/xx.js')` 这类绕过注入 hook 的路径，靠 SW 把干净路径透明转成 `/api/p/<seg>/...` 才稳。
 - **seg 携带 UA 意图**：base64 里以 `d|` 为前缀表示「按电脑 UA 请求」，页面里所有改写出的子资源地址都继承同一个 seg，所以单个网页应用勾选「访问电脑版」后整站一致。
 
+## 必须 HTTPS（Service Worker 的前提）
+
+前端依赖 Service Worker 做透明转发：让 iframe 的地址停在干净路径上，SPA 的整页跳转和动态 import 才不会绕开前缀。浏览器只在**安全上下文**里注册 Service Worker，也就是 `https://` 或 `localhost` / `127.0.0.1`。
+
+- 用**内网穿透**（Cloudflare Tunnel、frp + 证书、UGREENlink 之类）访问时，穿透侧通常会自动套 TLS，拿到的就是 https 域名，SW 正常注册，无需额外配置。
+- 如果**自己部署**、直接用 `http://<内网IP>:<端口>` 打开，浏览器会拒绝注册 SW。这种访问方式下代理模式的前缀转发会失效，表现为部分页面白屏或资源 404。需要自己套一层 TLS：NAS 反代加证书，或用带自动证书的隧道，然后用 `https://` 域名访问。
+
+> 顶层（整页打开）模式下页面直接占据窗口，对 SW 的依赖小一些；内嵌（页内嵌入）模式强依赖 SW，务必走 https。
+
 ## 端口模式变体（`port-mode/`）
 
 同一套代码的另一种安装形态：不设 `proxy_path`，改用 `dynamic_port` + `open_type: tab`，
