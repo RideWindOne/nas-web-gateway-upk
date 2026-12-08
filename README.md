@@ -57,7 +57,9 @@ https://raw.githubusercontent.com/RideWindOne/kmodloader-upk/main/apps.json
 - 用**内网穿透**（Cloudflare Tunnel、frp + 证书、UGREENlink 之类）访问时，穿透侧通常会自动套 TLS，拿到的就是 https 域名，SW 正常注册，无需额外配置。
 - 如果**自己部署**、直接用 `http://<内网IP>:<端口>` 打开，浏览器会拒绝注册 SW。这种访问方式下代理模式的前缀转发会失效，表现为部分页面白屏或资源 404。需要自己套一层 TLS：NAS 反代加证书，或用带自动证书的隧道，然后用 `https://` 域名访问。
 
-> 顶层（整页打开）模式下页面直接占据窗口，对 SW 的依赖小一些；内嵌（页内嵌入）模式强依赖 SW，务必走 https。
+> **打开方式建议优先用「整页打开」。** 内嵌模式受 iframe 限制较多：X-Frame-Options / Content-Security-Policy 的 frame-ancestors、frame-bust、SameSite Cookie、第三方存储隔离等都会导致部分网站直接打不开或登录态丢失；这类站点只能走整页打开。
+>
+> 整页打开模式下页面直接占据窗口，对 SW 的依赖也小一些；内嵌（页内嵌入）模式强依赖 SW，务必走 https。
 
 ## 端口模式变体（`port-mode/`）
 
