@@ -10,6 +10,13 @@
 //   2) ?__nwg=<seg> 首帧标记（iframe 第一次导航用它，避免与父页面消息竞态）；
 //   3) 主页面 clientId 名单（主页面的 /css /js 与被代理页面的同名路径会撞车）。
 
+// 应用可能挂在网关前缀下（飞牛 /app/<name>/）。SW 的 scope 就是该前缀：
+// 内部一律用"去掉前缀的干净路径"判断，发请求/跳转时再把前缀拼回去。
+const PREFIX = (() => {
+  try { return new URL(self.registration.scope).pathname.replace(/\/$/, ''); } catch (e) { return ''; }
+})();
+function withPrefix(p) { return PREFIX + p; }
+
 const DB = 'nwg-sw';
 const STORE = 'bind';
 const MAP = new Map();   // clientId -> seg
@@ -56,7 +63,15 @@ async function dbGet(key) {
 }
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) => e.waitUntil((async () => {
+  await self.clients.claim();
+  // 根路径模式：整个 origin 的根路径属于目标站点，SW 必须让路。
+  try {
+    const r = await fetch('/api/root', { cache: 'no-store' });
+    const d = await r.json();
+    if (d && d.root) await self.registration.unregister();
+  } catch (err) { /* 离线/接口不可用时保持原行为 */ }
+})()));
 
 self.addEventListener('message', (e) => {
   const d = e.data || {};
@@ -71,7 +86,7 @@ self.addEventListener('message', (e) => {
 // 网关自己的"文件级"入口：无论这个 client 绑定了哪台上游，都必须由网关回答。
 // 否则 pane 刷新（把 src 重新指向 boot.html）会被当成上游路径发给上游，
 // Unraid 的 nginx 直接回 404——这就是"页内刷新 404"。
-const RESERVED = new Set(['/boot.html', '/sw.js', '/index.html', '/css/style.css', '/js/app.js', '/favicon.ico']);
+const RESERVED = new Set(['/boot.html', '/sw.js', '/index.html', '/css/style.css', '/js/app.js', '/favicon.ico', '/__ui', '/__ui/']);
 
 // 网关自身的静态文件（固定名单，不再增长）。
 // 面板 iframe 例外：绿联 / Lucky 的首页路径就是 "/"，iframe 重载必须继续给上游。
@@ -80,7 +95,7 @@ const OWN = new Set(['/', '/index.html', '/sw.js', '/favicon.ico', '/boot.html',
 // 这些是"网关的服务端能力"，不是某个应用的特例；上游自己的 /api/v1/… 之类
 // 不在其中，会按归属正常转发。
 // 控制面：页面里的注入脚本和日志上报。无论页面归谁，都必须由网关自己回答。
-const GW_CONTROL = new Set(['/api/paneshim.js', '/api/inject.js', '/api/clientlog']);
+const GW_CONTROL = new Set(['/api/paneshim.js', '/api/inject.js', '/api/clientlog', '/api/root']);
 // 数据面：网关自己的后台接口。只有在"这个 client 还归网关"时才自己答；
 // 一旦 client 绑定了上游（应用直接长在根路径上的情况），同名路径属于上游——
 // Lucky 的 /api/info、/api/apps 之类跟网关撞名，以前在这里被一刀切走，
@@ -112,11 +127,27 @@ self.addEventListener('fetch', (e) => {
 
   // 跨源请求不接管（内网 http 直连模式的 iframe 就是跨源）
   if (u.origin !== self.location.origin) return;
+  if (PREFIX && u.pathname.indexOf(PREFIX + '/') === 0) {
+    u.pathname = u.pathname.slice(PREFIX.length) || '/';
+  }
   // 已经带前缀的请求直通后端
   if (u.pathname.indexOf('/api/p/') === 0 || u.pathname.indexOf('/__p/') === 0) return;
   // 注入到上游页面里的"控制面"脚本/上报：必须由网关自己回答，
   // 否则会跟着上游一起 404。这是网关唯一的保留路径，不含任何应用名。
   if (GW_CONTROL.has(u.pathname)) return;
+  // 根路径模式的导航页：它和某个上游共用同一个 origin，之前打开过应用的 client
+  // 还绑着上游。若不清掉这个归属，导航页自己发的 /api/apps、/api/history 会被
+  // 当成上游路径转发出去，界面一片空白、所有按钮都像"没反应"。
+  if (u.pathname === '/__ui' || u.pathname === '/__ui/') {
+    const cid = e.clientId || '';
+    const rid = e.resultingClientId || '';
+    if (cid) { MAP.delete(cid); e.waitUntil(dbDel(cid)); }
+    if (rid) { MAP.delete(rid); e.waitUntil(dbDel(rid)); }
+    LAST = '';
+    e.waitUntil(dbDel('__last'));
+    if (req.mode === 'navigate') APP.add(cid);
+    return;
+  }
   // 网关自己的文件：永远直通，不参与任何 upstream 归属判定。
   if (RESERVED.has(u.pathname)) return;
   // 其余 /api/ 不特殊对待：上游应用大量使用 /api/v1/…（EasyTier 的登录就是
@@ -243,7 +274,7 @@ async function handle(req, u, e) {
   const sp = new URLSearchParams(u.search);
   sp.delete('__nwg');
   const qs = sp.toString();
-  const target = '/api/p/' + seg + u.pathname + (qs ? '?' + qs : '');
+  const target = withPrefix('/api/p/' + seg + u.pathname) + (qs ? '?' + qs : '');
 
   // X-NWG-Pass 告诉后端"这是干净路径模式"：不补前缀、3xx 折成 X-NWG-Redirect。
   // 只加这一个头，其余原样，Body 一律不碰。
@@ -284,10 +315,11 @@ async function handle(req, u, e) {
     try { abs = new URL(loc0, req.url).href; } catch (err) { abs = ''; }
     if (!abs) return Response.redirect(loc0, 302);
     if (abs.indexOf(selfOrigin) === 0) {
-      const head = abs.slice(selfOrigin.length) || '/';
-      if (head.indexOf('/api/p/') === 0) return Response.redirect(head, 302);
-      if (/[?&](seg|__nwg)=/.test(head)) return Response.redirect(head, 302);
-      return Response.redirect(head + (head.indexOf('?') >= 0 ? '&' : '?') + '__nwg=' + seg, 302);
+      let head = abs.slice(selfOrigin.length) || '/';
+      if (PREFIX && head.indexOf(PREFIX + '/') === 0) head = head.slice(PREFIX.length);
+      if (head.indexOf('/api/p/') === 0) return Response.redirect(withPrefix(head), 302);
+      if (/[?&](seg|__nwg)=/.test(head)) return Response.redirect(withPrefix(head), 302);
+      return Response.redirect(withPrefix(head) + (head.indexOf('?') >= 0 ? '&' : '?') + '__nwg=' + seg, 302);
     }
     return Response.redirect(abs, 302);
   }
@@ -296,13 +328,14 @@ async function handle(req, u, e) {
   const rd = res.headers.get('x-nwg-redirect');
   if (rd) {
     const hi = rd.indexOf('#');
-    const head = hi >= 0 ? rd.slice(0, hi) : rd;
-    if (head.indexOf('/api/p/') === 0) return Response.redirect(head, 302);
+    let head = hi >= 0 ? rd.slice(0, hi) : rd;
+    if (PREFIX && head.indexOf(PREFIX + '/') === 0) head = head.slice(PREFIX.length);
+    if (head.indexOf('/api/p/') === 0) return Response.redirect(withPrefix(head), 302);
     // 已经自描述的地址（自带 seg / __nwg，例如后端给的 boot.html?seg=…）不要再追加
     // 当前 client 的 seg，否则跳转目标会被改写成"上一个页面"的上游——
     // 绿联内嵌打开 SuperEditor 时就是这样又被拉回绿联桌面。
-    if (/[?&](seg|__nwg)=/.test(head)) return Response.redirect(rd, 302);
-    return Response.redirect(head + (head.indexOf('?') >= 0 ? '&' : '?') + '__nwg=' + seg, 302);
+    if (/[?&](seg|__nwg)=/.test(head)) return Response.redirect(withPrefix(head) + (hi >= 0 ? rd.slice(hi) : ''), 302);
+    return Response.redirect(withPrefix(head) + (head.indexOf('?') >= 0 ? '&' : '?') + '__nwg=' + seg, 302);
   }
   // 不读 body，但也不原样把 res 交出去：fetch 得到的 Response 记着
   // "/api/p/<seg>/…" 这个 URL，浏览器会拿它当脚本/CSS 的基准地址，

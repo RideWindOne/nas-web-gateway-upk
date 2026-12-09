@@ -4,16 +4,17 @@
 //   2) INSTALLERS  —— 出口表，一个出口一行安装器
 // 加新出口 = 表里加一行；改地址规则 = 只改 resolve()。
 (function(){try{
-var P="__NWG_PREFIX__",O="__NWG_ORIGIN__",DUAMODE=__NWG_UA_MODE__,B="__NWG_BASE__",M="__NWG_MOUNT__",CLEAN=__NWG_CLEAN__,AUTH=__NWG_AUTH__;
+var P="__NWG_PREFIX__",O="__NWG_ORIGIN__",UAMODE="__NWG_UA_MODE__",B="__NWG_BASE__",M="__NWG_MOUNT__",CLEAN=__NWG_CLEAN__,AUTH=__NWG_AUTH__;
 // SELF = 本应用内的"页面地址前缀"。
 // 前缀模式：/app/naswebgateway/api/p/<seg>（页面地址本身就带代理前缀）
 // 干净模式（SW 接管）：/app/naswebgateway（页面地址是上游真实路径，前缀只用来兜 scope）
 var SELF=CLEAN?M:P;
 var DUA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var MUA="Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-// ---------- 1. UA 伪装（应用要求电脑版时） ----------
+// ---------- 1. UA 标识（native 默认 = 浏览器自带，不覆盖） ----------
 try{var _def=function(o,k,v){try{Object.defineProperty(o,k,{get:function(){return v;},configurable:true});}catch(e){}};
-if(DUAMODE){
+if(UAMODE==="desktop"){
 _def(Navigator.prototype,"userAgent",DUA);
 _def(Navigator.prototype,"appVersion",DUA.replace("Mozilla/",""));
 _def(Navigator.prototype,"platform","Win32");
@@ -23,13 +24,19 @@ try{var _uad={brands:[{brand:"Chromium",version:"131"},{brand:"Google Chrome",ve
 _uad.getHighEntropyValues=function(){return Promise.resolve({architecture:"x86",bitness:"64",brands:_uad.brands,mobile:false,platform:"Windows",platformVersion:"10.0.0",uaFullVersion:"131.0.0.0",model:"",fullVersionList:_uad.brands});};
 _uad.toJSON=function(){return{brands:_uad.brands,mobile:false,platform:"Windows"};};
 _def(Navigator.prototype,"userAgentData",_uad);}catch(e){}
+}else if(UAMODE==="mobile"){
+_def(Navigator.prototype,"userAgent",MUA);
+_def(Navigator.prototype,"appVersion",MUA.replace("Mozilla/",""));
+_def(Navigator.prototype,"platform","Linux armv8l");
+_def(Navigator.prototype,"vendor","Google Inc.");
 }
 }catch(e){}
+
 
 var _base=null,_bhost="";try{_base=new URL(O);_bhost=_base.hostname;}catch(e){}
 function isLan(h){return /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(h||"");}
 function enc(s){try{return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}catch(e){return "";}}
-function segFor(o){return (M||"")+"/api/p/"+enc((DUAMODE?"d|":"")+o);}
+function segFor(o){return (M||"")+"/api/p/"+enc((UAMODE==="desktop"?"d|":"")+o);}
 
 // ---------- 2. 唯一地址归一 ----------
 // 绿联第三方应用只肯吐 *.ugapp.link:<端口> 这种公网中继地址，局域网/DDNS 下打不开，
@@ -53,6 +60,10 @@ var gwPort=location.port||(location.protocol==="https:"?"443":"80");
 if(_bhost&&x.hostname===location.hostname&&x.port&&x.port!==gwPort){return segFor(x.protocol+"//"+_bhost+":"+x.port)+x.pathname+x.search+x.hash;}
 if(_base&&x.host===_base.host){u=x.pathname+x.search+x.hash;}
 else if(_bhost&&x.hostname===_bhost){return segFor(x.protocol+"//"+x.host)+x.pathname+x.search+x.hash;}
+// 上游页面经常用 127.0.0.1/localhost 拼自己家的服务（QWRT 的 ttyd :7681、
+// 部分后台的管理端口）。在代理里这种地址会打到 NAS 本机，日志就是
+// "dial tcp 127.0.0.1:7681: connection refused"。回环地址一律换回上游主机，端口保留。
+if(/^(127\.0\.0\.1|localhost|::1|\[::1\])$/i.test(x.hostname)&&_bhost&&!/^(127\.|localhost|::1|\[::1\])/i.test(_bhost)){return segFor(x.protocol+"//"+_bhost+(x.port?":"+x.port:""))+x.pathname+x.search+x.hash;}
 else if(isLan(x.hostname)){return segFor(x.protocol+"//"+x.host)+x.pathname+x.search+x.hash;}
 else return u;
 }catch(e){return u;}
@@ -101,7 +112,9 @@ window[n]=W;}
 function wsUrl(u){
 var a=u;if(u.indexOf("ws")!==0)a=(location.protocol==="https:"?"wss://":"ws://")+location.host+(u.charAt(0)==="/"?u:"/"+u);
 var x=new URL(a,location.href);
-if(x.pathname.indexOf(P)!==0)x.pathname=P+(x.pathname.charAt(0)==="/"?x.pathname:"/"+x.pathname);
+// 已经是 /api/p/<seg>/… 的绝对代理地址（跨目标 WebSocket）就别再补本页前缀，
+// 否则会拼成 /api/p/A/api/p/B/ws（ttyd 终端连不上就是这么来的）。
+if(x.pathname.indexOf("/api/p/")!==0){if(x.pathname.indexOf(P)!==0)x.pathname=P+(x.pathname.charAt(0)==="/"?x.pathname:"/"+x.pathname);}
 return x.toString();}
 
 function hookWebSocket(){ctor("WebSocket",wsUrl);}
@@ -224,11 +237,19 @@ var CSS='<style>'+
 '#bar.on .bx{display:flex}'+
 '#bar b{display:block;text-align:center;font-weight:500;font-size:10px;opacity:.4;'+
 'padding:2px 4px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'+
-'#bar button{all:unset;cursor:pointer;display:block;text-align:center;margin:0 3px;'+
-'padding:10px 0;border-radius:9px;font-size:19px;line-height:1;color:#22282f;white-space:nowrap;'+
+'#bar button{all:unset;cursor:pointer;display:flex;align-items:center;justify-content:center;margin:0 3px;'+
+'height:30px;padding:0;border-radius:9px;font-size:16px;line-height:1;color:#22282f;white-space:nowrap;'+
 'touch-action:manipulation;-webkit-tap-highlight-color:transparent}'+
 '#bar button:hover,#bar button:active{background:rgba(0,0,0,.08)}'+
 '#bar button.pct{font-size:19px;font-weight:400;letter-spacing:-.5px}'+
+'#bar button.sm{font-size:13px;font-weight:500;letter-spacing:0;padding:9px 0}'+
+'#bar .uag{display:flex;flex-direction:column;align-items:stretch;justify-content:space-between;gap:10px;margin:8px 3px}'+
+'#bar .uag button{flex:1 1 0;display:flex;align-items:center;justify-content:center;height:26px;padding:0;margin:0;border-radius:8px;background:rgba(0,0,0,.04);line-height:0}'+
+'#bar .uag button svg{width:15px;height:15px;display:block;margin:0 auto;fill:none;stroke:#3a4048;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round;opacity:.8}'+
+'#bar .uag button.on{background:rgba(0,140,255,.18)}'+
+'#bar .uag button.on svg{stroke:#0064d1;opacity:1}'+
+'#bar #z100,#bar #z50{font-size:13px;font-weight:500;letter-spacing:0}'+
+
 '#bar button.act{background:rgba(0,140,255,.16);color:#0064d1}'+
 '#bar i{display:block;height:1px;background:rgba(0,0,0,.1);margin:3px 6px}'+
 '#zl{display:block;text-align:center;padding:6px 0;font-size:11px;opacity:.75;cursor:pointer}'+
@@ -259,7 +280,7 @@ sr.innerHTML=CSS+
 '<div id="vm"></div><div id="cur"><svg viewBox="0 0 26 30" width="26" height="30">'+
 '<path d="M1.6 1.2 L1.6 19.4 L6.9 14.6 L10.9 23.6 L14.6 21.9 L10.7 13.1 L17.8 13.1 Z" '+
 'fill="#fff" stroke="#0d1117" stroke-width="1.6" stroke-linejoin="miter"/></svg></div>'+
-'<div id="bar"><span id="stripe">⋮</span><span class="bx"><b id="t"></b><i></i>'+
+'<div id="bar"><span id="stripe">⋮</span><span class="bx">'+
 '<button id="home" title="回到网关首页">⌂</button>'+
 '<button id="bk" title="后退">‹</button>'+
 '<button id="fw" title="前进">›</button>'+
@@ -272,6 +293,13 @@ sr.innerHTML=CSS+
 '<button id="z100" title="恢复 100%">1×</button>'+
 '<button id="z50" title="缩到 50%">½</button>'+
 '<i></i>'+
+'<span class="uag">'+
+'<button data-ua="native" title="原生 UA"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4"/><ellipse cx="8" cy="8" rx="3" ry="6.2"/></svg></button>'+
+'<button data-ua="desktop" title="电脑 UA"><svg viewBox="0 0 16 16"><rect x="1.6" y="2.4" width="12.8" height="8.6" rx="1"/><path d="M8 11v2.2M4.6 13.8h6.8"/></svg></button>'+
+'<button data-ua="mobile" title="手机 UA"><svg viewBox="0 0 16 16"><rect x="4.6" y="1.6" width="6.8" height="12.8" rx="1.4"/><path d="M7 12.4h2"/></svg></button>'+
+'</span>'+
+
+'<i></i>'+
 '<button id="full" title="全屏">⛶</button>'+
 '<button id="vmbtn" title="虚拟鼠标（开启后触摸只用来移动光标，再点一次关闭）">⌖</button>'+
 '<button id="cfgbtn" title="工具条设置">⚙</button>'+
@@ -283,6 +311,8 @@ sr.innerHTML=CSS+
 '<div class="r"><span>背景透明度 <em id="v3"></em></span><input id="c3" type="range" min="20" max="95" step="5"></div>'+
 '<div class="r"><span>缩放方式 <em id="v4">浏览器</em></span>'+
 '<div class="seg"><button data-m="1" title="浏览器 viewport 缩放，零补丁">浏览器</button><button data-m="0" title="body{zoom} + 坐标补丁">body</button></div></div>'+
+'<div class="r"><span>UA 标识 <em id="v5">原生</em></span>'+
+'<div class="seg" id="uaseg"><button data-ua="native">原生</button><button data-ua="desktop">电脑</button><button data-ua="mobile">手机</button></div></div>'+
 '<div class="r"><span>坐标探针 <em>排查菜单飘</em></span><label style="display:flex;gap:6px;align-items:center;font-size:12px"><input id="cprobe" type="checkbox" style="width:auto;accent-color:#0a84ff">显示最近一次按下的坐标</label></div>'+
 '<div class="r"><span>拦截 scale <em>body模式</em></span><label style="display:flex;gap:6px;align-items:center;font-size:12px"><input id="cvv" type="checkbox" style="width:auto;accent-color:#0a84ff">把 visualViewport.scale 固定为当前比例</label></div>'+
 '<div class="r"><span>自动降级 <em>浏览器缩放守不住时</em></span><label style="display:flex;gap:6px;align-items:center;font-size:12px"><input id="cfb" type="checkbox" style="width:auto;accent-color:#0a84ff">实测比例不符就自动切 body</label></div>'+
@@ -292,7 +322,7 @@ var bar=sr.getElementById("bar"),cfg=sr.getElementById("cfg");
 // 去掉之前排查缩放时加的布局探针文字（布局宽度/屏宽/缩放方式），百分比和其它按钮保留
 var _zdbg=sr.getElementById("zdbg");if(_zdbg)_zdbg.style.setProperty("display","none","important");
 var vmLayer=sr.getElementById("vm"),cur=sr.getElementById("cur");
-try{sr.getElementById("t").textContent=(document.title||O||"").slice(0,40);}catch(e){}
+
 
 function applyCfg(){
 host.style.setProperty("--bw",CFG.bw+"px");
@@ -556,6 +586,41 @@ try{sr.getElementById("zl").addEventListener("click",function(){setZ(1);});}catc
 on("z100",function(){setZ(1);});
 on("z50",function(){setZ(0.5);});
 applyZ();
+
+// ---------------- UA 标识切换 ----------------
+// 三态：原生（浏览器自带，默认）→ 电脑（Windows Chrome）→ 手机（Android Chrome）。
+// 出站 UA 是服务端按 nwg_ua cookie 决定的，所以切换时写 cookie 后重载一次。
+var UALIST=["native","desktop","mobile"];
+var UALBL={native:"原生",desktop:"电脑",mobile:"手机"};
+var UATIP={native:"原生：浏览器自带 UA，不做任何伪装",desktop:"电脑：伪装 Windows Chrome",mobile:"手机：伪装 Android Chrome"};
+// 以 cookie 为准（比 build 时下发的 UAMODE 新）：旧页面里脚本可能是切换前的，光看 UAMODE 会永远显示旧值。
+function cookieUA(){
+try{var m=document.cookie.match(/(?:^|; )nwg_ua=(native|desktop|mobile|1|0)/);
+if(!m)return null;var v=m[1];
+return v==="1"?"desktop":(v==="0"?"mobile":v);}catch(e){return null;}
+}
+function curUA(){var c=cookieUA();if(c)return c;
+return (UAMODE==="desktop"||UAMODE==="mobile")?UAMODE:"native";}
+function paintUA(){
+try{var m=curUA();
+var bs=sr.querySelectorAll("[data-ua]");
+for(var i=0;i<bs.length;i++){bs[i].className=(bs[i].getAttribute("data-ua")===m?"on":"");}
+var v5=sr.getElementById("v5");if(v5)v5.textContent=UALBL[m]||"原生";}catch(e){}
+}
+paintUA();
+function setUA(next){
+if(next!==curUA()){
+try{document.cookie="nwg_ua="+next+"; path=/; max-age=31536000; SameSite=Lax";}catch(e){}
+try{localStorage.setItem("nwg-ua-mode",next);}catch(e){}
+paintUA();
+try{location.reload();}catch(e){}
+}else{paintUA();}
+}
+try{var _uabs=sr.querySelectorAll("[data-ua]");
+for(var _ui=0;_ui<_uabs.length;_ui++){(function(b){
+b.addEventListener("click",function(ev){try{ev.stopPropagation();}catch(e){}
+setUA(b.getAttribute("data-ua"));});
+})(_uabs[_ui]);}}catch(e){}
 
 // 手动选缩放方式：自动 / 浏览器 / body（都是重载一次，让页面按新方式重新排版）
 try{var segs2=sr.querySelectorAll("#cfg .seg button");

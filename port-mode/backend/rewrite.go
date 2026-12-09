@@ -71,10 +71,9 @@ var injectTpl string
 
 // injectJS 由 /api/inject.js 下发：单一模板 + 占位符替换，不再定点插补丁。
 // 地址规则只在模板的 resolve() 里定义一次，出口只在 INSTALLERS 表里安装一次。
-func injectJS(prefix, origin, baseDir string, desktop bool, mount string, clean bool, auth bool) string {
-	uaMode := "0"
-	if desktop {
-		uaMode = "1"
+func injectJS(prefix, origin, baseDir, uaMode string, mount string, clean bool, auth bool) string {
+	if uaMode != uaDesktop && uaMode != uaMobile {
+		uaMode = uaNative
 	}
 	if baseDir == "" {
 		baseDir = "/"
@@ -305,11 +304,10 @@ func viewportMeta(body []byte) []byte {
 //  2. 注入运行期脚本。这一步是必需的：没有它，飞牛/绿联桌面里
 //     window.open('/app/terminal')、target=_blank 链接全都走原生行为，
 //     要么在同一个标签里被顶掉，要么打到上游的 /app/… 上得到 404。
-func injectCleanHTML(body []byte, mount, baseDir, origin string, desktop bool) []byte {
+func injectCleanHTML(body []byte, mount, baseDir, origin, uaMode string) []byte {
 	body = rebaseAbsPaths(body, mount)
-	uaMode := "0"
-	if desktop {
-		uaMode = "1"
+	if uaMode != uaDesktop && uaMode != uaMobile {
+		uaMode = uaNative
 	}
 	inj := []byte(`<script src="` + "/api/inject.js" + `?p=` + url.QueryEscape(mount) +
 		`&m=` + url.QueryEscape(mount) + `&c=1` + `&ua=` + uaMode +
@@ -327,7 +325,7 @@ func injectCleanHTML(body []byte, mount, baseDir, origin string, desktop bool) [
 	return append(inj, body...)
 }
 
-func rewriteHTML(body []byte, prefix, baseDir, origin string, desktop bool) []byte {
+func rewriteHTML(body []byte, prefix, baseDir, origin, uaMode string) []byte {
 	body = reBase.ReplaceAll(body, nil)
 	body = reAttr.ReplaceAll(body, []byte("${1}=${2}"+prefix+"/${3}"))
 	body = reAttrRoot.ReplaceAll(body, []byte("${1}=${2}"+prefix+"/${3}"))
@@ -358,9 +356,8 @@ func rewriteHTML(body []byte, prefix, baseDir, origin string, desktop bool) []by
 		baseHref += strings.TrimPrefix(baseDir, "/")
 	}
 
-	uaMode := "0"
-	if desktop {
-		uaMode = "1"
+	if uaMode != uaDesktop && uaMode != uaMobile {
+		uaMode = uaNative
 	}
 	// 只用外部脚本：内联 <script> 的源码在某些页面（Unraid 这类把
 	// 头部内容当文本渲染的模板）会被当成正文显示出来，页面上就会冒出一大段代码。
@@ -600,13 +597,12 @@ func injectPaneShim(body []byte, seg string) []byte {
 // injectRuntimeOnly 只做一件事：在 <head> 里插一条运行期脚本，不改页面路径。
 // 用于 SW 干净路径模式下的顶层文档：路径已经是对的，不需要 rebase，
 // 但顶层页面没有外面的壳，必须拿到完整的地址归一 + 浮动工具条。
-func injectRuntimeOnly(body []byte, prefix, mount, origin, baseDir string, desktop bool) []byte {
+func injectRuntimeOnly(body []byte, prefix, mount, origin, baseDir, uaMode string) []byte {
 	if len(body) == 0 {
 		return body
 	}
-	uaMode := "0"
-	if desktop {
-		uaMode = "1"
+	if uaMode != uaDesktop && uaMode != uaMobile {
+		uaMode = uaNative
 	}
 	inj := []byte(`<script src="` + "/api/inject.js" + `?p=` + url.QueryEscape(prefix) +
 		`&m=` + url.QueryEscape(mount) + `&c=1&ua=` + uaMode +

@@ -68,11 +68,13 @@
       path = t.pathname + t.search + t.hash;
     } catch (e) { /* 解析失败就按原 seg 走 */ }
   }
-  var P = seg ? '/api/p/' + seg + '/' : '';
+  // 网关前缀（飞牛 /app/<name>/）：按当前地址推出来
+  var BASE = location.pathname.replace(/\/boot\.html$/, '');
+  var P = seg ? BASE + '/api/p/' + seg + '/' : '';
 
   function gotoPrefix() {
     // SW 不可用时的退路：退回带前缀的旧行为（传统后台仍然能用，SPA 会退化）
-    location.replace(P || '/');
+    location.replace(P || (BASE + '/'));
   }
 
   if (!seg) { gotoPrefix(); return; }

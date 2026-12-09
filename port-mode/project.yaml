@@ -20,7 +20,7 @@ is_docker_app: false
 # app_serv 用 CGO_ENABLED=0 静态链接，不依赖 shell 也不依赖动态库；
 # www / data 路径分别由 UGAPP_INSTALL_DIR、UGAPP_DATA_DIR 推导（unit 里已注入），
 # 端口默认 21010，因此不需要任何传参。
-start_cmd: app/app_serv -auth=false
+start_cmd: app/app_serv -auth=true
 
 # 网关端口。Application Port 文档：请求只有匹配 proxy_path 才会转发到后端。
 # 实测（/etc/nginx/server.d/{appid}.conf）：proxy_path 被原样翻译成

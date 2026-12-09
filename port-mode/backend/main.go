@@ -49,6 +49,23 @@ func (s *statusRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, http.ErrNotSupported
 }
 
+// rootAwareAuth：-auth=true 时不是无条件全站鉴权。
+// 配了根路径目标，鉴权只罩导航页（根部要原样直通上游）；
+// 根路径为空，就回到以前那种全站鉴权。
+func rootAwareAuth(a *authStore, rm *RootMode, h http.Handler) http.Handler {
+	if !a.enabled {
+		return h
+	}
+	global := a.Wrap(h)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rm.Get() == "" {
+			global.ServeHTTP(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func reqLog(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !(strings.Contains(r.URL.Path, "/api/p/") || strings.HasPrefix(r.URL.Path, "/api/")) {
@@ -167,26 +184,87 @@ func main() {
 		}
 	}
 
+	// 首启种子：安装包在程序旁边放一份 apps.json（打包时把用户测试用的导航卡片带进去），
+	// data 目录里还没有 cards 时复制过去，装完打开就是现成的一堆站点，不用重新配。
+	if _, err := os.Stat(filepath.Join(*dataDir, "apps.json")); err != nil {
+		for _, cand := range []string{filepath.Join(installDir, "apps.json"), "./apps.json"} {
+			if cand == "" {
+				continue
+			}
+			b, err := os.ReadFile(cand)
+			if err != nil {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(*dataDir, "apps.json"), b, 0o644); err == nil {
+				log.Printf("seeded apps.json from %s", cand)
+				break
+			}
+		}
+	}
+
 	store := NewStore(*dataDir)
 	jar := NewCookieJar(filepath.Join(*dataDir, "cookies.json"))
 	proxy := NewPureProxy(jar, *insecure)
+	rootMode := NewRootMode(*dataDir, "", true)
 
-	// 账号体系：只有 -auth 打开时才生效（飞牛/绿联的 fpk 部署保持原样，由 NAS 门户负责登录）。
+	// 账号体系：只由 -auth 控制，和以前一致；根路径只改转发，不改鉴权。
 	authSvc := NewAuth(*dataDir, *auth)
 	authOn = *auth
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/setup", authSvc.SetupHandler)
-	mux.HandleFunc("/login", authSvc.LoginHandler)
+	// 根路径模式下，登录/初始化页属于上游站点的页面，不能被网关自己的
+	// 鉴权路由截胡（否则 /login 会被 302 回 /，上游登录流程永远走不进去）。
+	// 导航页守卫：-auth 打开时，/__ui 和它用到的几个 /api 必须登录。
+	// 根路径为空时外面还有一层全站鉴权，这里是双保险（已登录就直接过）。
+	uiAuth := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !*auth || authSvc.authed(r) {
+				h(w, r)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(w, `{"ok":false,"error":"auth required"}`)
+				return
+			}
+			http.Redirect(w, r, authPath("/login")+"?next="+queryEscape(r.URL.RequestURI()), http.StatusFound)
+		}
+	}
+
+	// 根路径模式下上游自己也有 /login、/setup（飞牛、绿联都这样），这些一律
+	// 让给上游：否则客户端登录会被网关的初始化页截胡。网关自己的登录页退到
+	// /__ui/login、/__ui/setup，只有 /__ui 需要登录时才用得到。
+	authBaseFn = func() string {
+		if rootMode.Get() != "" {
+			return "/__ui"
+		}
+		return ""
+	}
+
+	proxyIfRoot := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if rt := rootMode.Get(); rt != "" {
+				serveRootPlain(w, r, rt)
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("/setup", proxyIfRoot(authSvc.SetupHandler))
+	mux.HandleFunc("/login", proxyIfRoot(authSvc.LoginHandler))
 	mux.HandleFunc("/logout", authSvc.LogoutHandler)
+	mux.HandleFunc("/__ui/login", authSvc.LoginHandler)
+	mux.HandleFunc("/__ui/setup", authSvc.SetupHandler)
+	mux.HandleFunc("/__ui/logout", authSvc.LogoutHandler)
 
 	// 网关把 proxy_path(/api) 之下的请求转发到这里；/api/history 等精确路由
 	// 优先于 /api/p/ 前缀，两者不冲突。
 	// /__p/ 保留给本机直连调试（不经过网关时用）。
 	// UGOS UPK 形态下只有 /api 前缀的请求会被网关转发到后端，/__nwg_escape 这种
-// 裸路径会落到网关静态目录 → 404 ERR_HTTP_RESPONSE_CODE_FAILURE。
-// 所以逃逸页同时挂在 /api/__nwg_escape（前端优先用这条）。
+	// 裸路径会落到网关静态目录 → 404 ERR_HTTP_RESPONSE_CODE_FAILURE。
+	// 所以逃逸页同时挂在 /api/__nwg_escape（前端优先用这条）。
 	escH := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -194,12 +272,15 @@ func main() {
 	}
 	mux.HandleFunc("/api/__nwg_escape", escH)
 	mux.HandleFunc(uiBase+"/__nwg_escape", escH)
-	mux.HandleFunc("/api/p/", proxy.ServeHTTP)
+	// /api/p/ 是按 base64 目标任意转发的入口，未登录的人也能用它当开放代理，
+	// 所以和导航页 API 一样必须过鉴权；/__p/ 只留给本机调试（不对外暴露）。
+	mux.HandleFunc("/api/p/", uiAuth(proxy.ServeHTTP))
 	mux.HandleFunc("/__p/", proxy.ServeHTTP)
 	// v2 不再提供 relay（旧版用于本机直连调试），前端未使用。
-	mux.HandleFunc("/api/history", store.HistoryHandler())
-	mux.HandleFunc("/api/fav", store.FavHandler())
-	mux.HandleFunc("/api/apps", store.AppsHandler())
+	mux.HandleFunc("/api/root", uiAuth(rootMode.Handler()))
+	mux.HandleFunc("/api/history", uiAuth(store.HistoryHandler()))
+	mux.HandleFunc("/api/fav", uiAuth(store.FavHandler()))
+	mux.HandleFunc("/api/apps", uiAuth(store.AppsHandler()))
 	mux.HandleFunc("/api/info", infoHandler(*auth))
 	mux.HandleFunc("/api/health", healthHandler)
 	// 被代理页面的注入脚本走外部 URL：页面里只有一个 <script src>，
@@ -251,6 +332,30 @@ func main() {
 
 	fs := http.FileServer(http.Dir(*wwwDir))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 导航页入口：根路径模式开启后首页已经被目标占用，改目标地址只能走 /__ui。
+		if r.URL.Path == "/__ui" || r.URL.Path == "/__ui/" {
+			if rootMode.UI() {
+				uiAuth(func(w http.ResponseWriter, r *http.Request) {
+					if !writeIndex(w, *wwwDir) {
+						http.NotFound(w, r)
+					}
+				})(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		// 单目标模式：除了自家静态文件，其余一律原样转给固定目标。
+		// 根模式下连 /login、/setup 这类自家路由也必须让给上游，
+		// 否则上游的登录流程永远进不去（自家 /login 会 302 回 /）。
+		// 但有一条例外：已经明确带着"前缀应用归属"线索的请求（?__nwg=<seg>
+		// 或 Referer 指向 /api/p/<seg>/）绝不能被根目标截胡。否则 SW 没认领到
+		// 归属时的裸路径（上游登录 302 后的干净地址、ttyd 的 ws 裸地址）会被喂给
+		// 根目标，表现就是"打开 A 应用却弹回根站点的登录页"。
+		if rt := rootMode.Get(); rt != "" && r.URL.Path != "/api/root" && !isStaticFile(*wwwDir, r.URL.Path) && !ownedByPrefix(r) {
+			serveRootPlain(w, r, rt)
+			return
+		}
 		// WebSocket 升级请求：SW 拦不到 ws://，会以裸路径落到这里，
 		// 交给代理按"最近一次上游"接回去（飞牛的实时状态就靠这条连接）。
 		if proxy.ServeFallback(w, r) {
@@ -288,11 +393,11 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", *addr, *port),
-		Handler:           reqLog(escapeFirst(authSvc.Wrap(nestedInject(stripBase(mux))))),
+		Handler:           reqLog(escapeFirst(rootAwareAuth(authSvc, rootMode, nestedInject(stripBase(mux))), rootMode)),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
-	log.Printf("nas-web-gateway %s:%d data=%s www=%s insecure=%v base=%q sock=%q auth=%v",
-		*addr, *port, *dataDir, *wwwDir, *insecure, uiBase, *sock, *auth)
+	log.Printf("nas-web-gateway %s:%d data=%s www=%s insecure=%v base=%q sock=%q auth=%v root=%q rootui=%v",
+		*addr, *port, *dataDir, *wwwDir, *insecure, uiBase, *sock, *auth, rootMode.Get(), rootMode.UI())
 	if *sock != "" {
 		_ = os.Remove(*sock)
 		ul, err := net.Listen("unix", *sock)
@@ -324,7 +429,7 @@ func injectHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing p", http.StatusBadRequest)
 		return
 	}
-	w.Write([]byte(injectJS(p, o, r.URL.Query().Get("d"), r.URL.Query().Get("ua") == "1",
+	w.Write([]byte(injectJS(p, o, r.URL.Query().Get("d"), r.URL.Query().Get("ua"),
 		r.URL.Query().Get("m"), r.URL.Query().Get("c") == "1", authOn)))
 }
 
@@ -379,13 +484,19 @@ func cookieNames(c string) string {
 	return strings.Join(names, ",")
 }
 
-func escapeFirst(next http.Handler) http.Handler {
+func escapeFirst(next http.Handler, rm *RootMode) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/__nwg_escape") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
+			// 回导航页的目标：根路径模式下 "/" 已经被根目标占用，必须显式回 /__ui，
+			// 否则悬浮条的 ⌂ 会把用户送回根站点的首页（而不是网关导航页）。
+			home := uiBase + "/?__nwg_home=1"
+			if rm != nil && rm.Get() != "" {
+				home = uiBase + "/__ui"
+			}
 			if r.URL.Query().Get("step") == "2" {
-				fmt.Fprintf(w, escapeHTML2, strconv.Quote(uiBase))
+				fmt.Fprintf(w, escapeHTML2, strconv.Quote(uiBase), strconv.Quote(home))
 			} else {
 				fmt.Fprintf(w, escapeHTML, strconv.Quote(uiBase))
 			}
@@ -422,11 +533,25 @@ const escapeHTML2 = `<!doctype html><html><head><meta charset="utf-8">
 <body style="font-family:system-ui;padding:18px;color:#333">
 <p>正在返回导航…</p>
 <p><a id="lk" href="#" style="color:#0a84ff">点这里返回导航</a></p>
-<script>var BASE=%s;</script>
+<script>var BASE=%s,HOME=%s;</script>
 <script>
 (function(){
-function go(){location.replace(BASE+"/?__nwg_home=1&t="+Date.now());}
+function go(){location.replace(HOME+(HOME.indexOf("?")>=0?"&":"?")+"t="+Date.now());}
 try{document.getElementById("lk").onclick=function(e){e.preventDefault();go();};}catch(e){}
 setTimeout(go,80);
 })();
 </script></body></html>`
+
+// ownedByPrefix 判断这条请求是否明确属于某个 /api/p/<seg>/ 前缀应用。
+// 只看两类"确定性线索"：地址栏上的 ?__nwg=<seg>（boot.html 打开应用时会带），
+// 以及 Referer 指向前缀/带 __nwg 的页面。根路径模式下这类请求必须交回前缀代理，
+// 不能让根目标顶替（否则上游登录 302 的干净地址、ttyd 的裸 ws 都会跑错站点）。
+func ownedByPrefix(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if v := r.URL.Query().Get("__nwg"); v != "" {
+		return true
+	}
+	return segFromReferer(r) != ""
+}

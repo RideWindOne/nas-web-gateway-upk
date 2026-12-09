@@ -60,7 +60,7 @@ func serveUI(w http.ResponseWriter, r *http.Request, wwwDir string) bool {
 // writeIndex 输出改写过根绝对路径的首页，不做路径判断：
 // 桌面（绿联 /app/<name>/desktop/?os=ugospro、飞牛同类追加段）会在应用地址后面
 // 挂上自己的路径后缀，这些后缀不属于任何静态文件，也不该 404——回首页即可。
-func writeIndex(w http.ResponseWriter, wwwDir string) bool {
+func writeIndex(w http.ResponseWriter, wwwDir string, noSW ...bool) bool {
 	b, err := os.ReadFile(filepath.Join(wwwDir, "index.html"))
 	if err != nil {
 		return false
@@ -72,6 +72,11 @@ func writeIndex(w http.ResponseWriter, wwwDir string) bool {
 	// 页面里的绝对跳转又会绕出前缀 → 被当成"上一层的会话"恢复 → 套娃。
 	// v2 的接管完全依赖 SW（只剩一个明文端口），这一行必须去掉。
 	inject := []byte(`<base href="` + uiBase + `/"><script>window.__NWG_BASE__="` + uiBase + `";</script>`)
+	if len(noSW) > 0 && noSW[0] {
+		// 根路径模式不需要也不应该注册 Service Worker：那个 SW 会把 /__ui 当成
+		// 上游页面的干净路径转发出去，导航页就被目标站点顶掉了。
+		inject = append(inject, []byte(`<script>window.__NWG_NO_SW__=true;</script>`)...)
+	}
 	if i := bytes.Index(b, []byte("<head>")); i >= 0 {
 		i += len("<head>")
 		b = append(b[:i], append(inject, b[i:]...)...)

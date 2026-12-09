@@ -188,6 +188,7 @@ type pureDocKey struct{}
 // iframe 里则维持只有 shim 的老行为，避免父页面收不到 postMessage。
 type pureTopKey struct{}
 type pureBaseKey struct{}
+type pureRootKey struct{}
 type pureDirKey struct{}
 type pureOriginKey struct{}
 
@@ -241,6 +242,8 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 				r.Header.Set("X-NWG-VPZ", strconv.FormatFloat(z, 'f', 4, 64))
 				r.Header.Set("X-NWG-VPW", strconv.Itoa(zoomWidthFor(r)))
 			}
+			rootMode := r.Header.Get("X-Nwg-Root-Mode") == "1"
+			r.Header.Del("X-Nwg-Root-Mode")
 			raw := strings.TrimPrefix(r.URL.Path, "/api/p/")
 			seg, rest := raw, ""
 			if i := strings.Index(raw, "/"); i >= 0 {
@@ -282,10 +285,14 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 					r.Header.Set("X-Forwarded-For", ip)
 				}
 			}
-			// UA 由前端决定：seg 带 "d|" 或浏览器侧 nwg_ua=desktop 就是电脑版，
-			// 否则按移动端身份访问。这里必须尊重开关，不能再无条件钉死桌面 UA。
-			desk := isDesktopSeg(seg) || uaMode(r)
-			applyUA(r.Header, desk)
+			// UA 由前端决定：seg 带 "d|" 就是电脑版，浏览器侧 nwg_ua 传
+			// native / desktop / mobile。这里必须尊重开关，不再无条件钉死桌面 UA。
+			segUA := uaModeFromSeg(seg)
+			if segUA == "" {
+				segUA = uaMode(r)
+			}
+			desk := segUA == uaDesktop
+			applyUA(r.Header, segUA)
 			if jarCookie := p.jar.Get(cookieKey(u.Host)); jarCookie != "" {
 				r.Header.Set("Cookie", mergeCookie(r.Header.Get("Cookie"), jarCookie))
 			}
@@ -294,7 +301,7 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			// 绝对/相对路径补上前缀、把同源 3xx 改写成带前缀的 Location，
 			// 否则页面里的 /cgi、/webGui、./static 全都会打到网关根 → 404 白屏。
 			// SW 接管后（带 X-NWG-Pass）走干净路径，保持原样不改写。
-			pass := r.Header.Get("X-NWG-Pass") != ""
+			pass := r.Header.Get("X-NWG-Pass") != "" || rootMode
 			baseDir := "/"
 			if rest != "" {
 				if strings.HasSuffix(rest, "/") {
@@ -304,6 +311,7 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 				}
 			}
 			ctx := context.WithValue(r.Context(), pureTargetKey{}, u.Host)
+			ctx = context.WithValue(ctx, pureRootKey{}, rootMode)
 			ctx = context.WithValue(ctx, pureSegKey{}, seg)
 			ctx = context.WithValue(ctx, pureDeskKey{}, desk)
 			ctx = context.WithValue(ctx, purePassKey{}, pass)
@@ -325,7 +333,11 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			ctx = context.WithValue(ctx, pureTopKey{}, dest == "document")
 			// 前缀模式下的"对外前缀"必须带上应用挂载点（飞牛是 /app/naswebgateway）。
 			// 少了它，改写的 Location 和 <base href> 都会落到网关根 → 404。
-			ctx = context.WithValue(ctx, pureBaseKey{}, withBase("/api/p/"+seg))
+			if rootMode {
+				ctx = context.WithValue(ctx, pureBaseKey{}, "")
+			} else {
+				ctx = context.WithValue(ctx, pureBaseKey{}, withBase("/api/p/"+seg))
+			}
 			ctx = context.WithValue(ctx, pureDirKey{}, baseDir)
 			ctx = context.WithValue(ctx, pureOriginKey{}, origin)
 			*r = *r.WithContext(ctx)
@@ -334,10 +346,15 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			host, _ := resp.Request.Context().Value(pureTargetKey{}).(string)
 			seg, _ := resp.Request.Context().Value(pureSegKey{}).(string)
 			desk, _ := resp.Request.Context().Value(pureDeskKey{}).(bool)
+			uaHere := uaMode(resp.Request)
+			if desk {
+				uaHere = uaDesktop
+			}
 			pass, _ := resp.Request.Context().Value(purePassKey{}).(bool)
 			isDoc, _ := resp.Request.Context().Value(pureDocKey{}).(bool)
 			isTop, _ := resp.Request.Context().Value(pureTopKey{}).(bool)
 			base, _ := resp.Request.Context().Value(pureBaseKey{}).(string)
+			rootMode, _ := resp.Request.Context().Value(pureRootKey{}).(bool)
 			dir, _ := resp.Request.Context().Value(pureDirKey{}).(string)
 			origin, _ := resp.Request.Context().Value(pureOriginKey{}).(string)
 			// 电脑版模式：把"请使用电脑访问"的拦截脚本换成空实现
@@ -374,7 +391,7 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			// SW 干净模式：改成 200 + X-NWG-Redirect，由 SW 回一条"干净地址"的 302。
 			// 前缀模式（无 SW，内网 http 直连）：直接把 Location 改写成带前缀的地址，
 			// 浏览器跟着跳，地址栏与前缀一致，刷新天然正确（= 0174 的行为）。
-			if isRedirectCode(resp.StatusCode) && resp.Request.URL != nil {
+			if isRedirectCode(resp.StatusCode) && resp.Request.URL != nil && !rootMode {
 				if loc := resp.Header.Get("Location"); loc != "" {
 					if lu, err := url.Parse(loc); err == nil {
 						abs := lu
@@ -517,7 +534,9 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 						}
 					}
 					if len(body) > 0 {
-						if pass {
+						if rootMode {
+							// 单目标模式：路径本来就是对的，保持上游原样。
+						} else if pass {
 							// SW 干净路径：地址本身正确，只需两件事——
 							// 1) 根绝对路径补上挂载前缀（否则 href="/webGui/…" 跑出 SW scope）；
 							// 2) 插一段“新窗口”shim：target=_blank / window.open 出来的
@@ -526,12 +545,12 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 							//    postMessage 依赖父页面，父页面没接住就“点了没反应”，
 							//    所以这里只用 shim 这一条自洽的路径。
 							if isTop {
-								body = injectPaneShim(injectRuntimeOnly(body, base, uiBase, origin, dir, desk), seg)
+								body = injectPaneShim(injectRuntimeOnly(body, base, uiBase, origin, dir, uaHere), seg)
 							} else {
 								body = injectPaneShim(rebaseAbsPaths(body, uiBase), seg)
 							}
 						} else {
-							body = rewriteHTML(body, base, dir, origin, desk)
+							body = rewriteHTML(body, base, dir, origin, uaHere)
 						}
 						vz, vw := 1.0, 0
 						if v := resp.Request.Header.Get("X-NWG-VPZ"); v != "" {
@@ -585,6 +604,17 @@ func (p *PureProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.rp.ServeHTTP(w, r)
+}
+
+// ServeRoot 单目标根路径模式：把当前请求伪装成"该唯一目标的 /api/p/<seg>/"，
+// 但对外前缀为空，HTML 与 Location 都不补前缀，客户端只看到干净的 /。
+func (p *PureProxy) ServeRoot(w http.ResponseWriter, r *http.Request, origin string) {
+	seg := base64.RawURLEncoding.EncodeToString([]byte(origin))
+	r2 := r.Clone(r.Context())
+	r2.Header = r.Header.Clone()
+	r2.URL.Path = "/api/p/" + seg + "/" + strings.TrimPrefix(r.URL.Path, "/")
+	r2.Header.Set("X-Nwg-Root-Mode", "1")
+	p.ServeHTTP(w, r2)
 }
 
 // ServeFallback 兜住 Service Worker 拦不到的请求（主要是 WebSocket 升级）：

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -26,45 +27,85 @@ const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 const mobileUA = "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+// UA 标识三态：native（浏览器原样，默认）/ desktop（伪装电脑）/ mobile（伪装手机）。
+// 前端工具条用 nwg_ua 这个本域 cookie 传值，缺省即为 native —— 不再默认钉死桌面 UA。
+const (
+	uaNative  = "native"
+	uaDesktop = "desktop"
+	uaMobile  = "mobile"
+)
+
 // applyUA 统一改写出站请求的 UA 与 UA-CH（Client Hints）。
 // 只换 User-Agent 不够：手机 Chrome 会带 sec-ch-ua-mobile: ?1，上游站点读到
 // 这个就直接把请求判成手机，绿联云桌面因此仍会跳到 check-mobile 拦截页。
-func applyUA(h http.Header, desktop bool) {
-	if desktop {
+// native 表示完全不碰，浏览器自己带什么就发什么。
+func applyUA(h http.Header, mode string) {
+	switch mode {
+	case uaDesktop:
 		h.Set("User-Agent", desktopUA)
 		h.Set("Sec-CH-UA-Mobile", "?0")
 		h.Set("Sec-CH-UA-Platform", `"Windows"`)
 		h.Del("Sec-CH-UA-Model")
 		h.Del("Sec-CH-UA-Platform-Version")
-		return
+	case uaMobile:
+		h.Set("User-Agent", mobileUA)
+		h.Set("Sec-CH-UA-Mobile", "?1")
+		h.Set("Sec-CH-UA-Platform", `"Android"`)
+		h.Set("Sec-CH-UA-Model", "SM-S918B")
+		h.Del("Sec-CH-UA-Platform-Version")
+	default:
+		// native：原样转发，不改任何 UA 相关头
 	}
-	h.Set("User-Agent", mobileUA)
 }
 
-func uaMode(r *http.Request) bool {
-	if r.Header.Get("X-Nwg-Force-UA") == "desktop" {
-		return true
+func uaMode(r *http.Request) string {
+	switch r.Header.Get("X-Nwg-Force-UA") {
+	case "desktop":
+		return uaDesktop
+	case "mobile":
+		return uaMobile
 	}
 	ck, err := r.Cookie("nwg_ua")
-	return err == nil && ck.Value == "desktop"
+	if err != nil {
+		return uaNative
+	}
+	switch ck.Value {
+	case uaDesktop, uaMobile:
+		return ck.Value
+	case "1":
+		return uaDesktop
+	case "0":
+		return uaMobile
+	}
+	return uaNative
 }
 
 func uaFor(r *http.Request) string {
-	if uaMode(r) {
+	switch uaMode(r) {
+	case uaDesktop:
 		return desktopUA
+	case uaMobile:
+		return mobileUA
 	}
-	return mobileUA
+	return ""
 }
 
 // uaModeFromHeader 给 ReverseProxy 的 Director 用：那里只剩克隆出来的请求头。
-func uaModeFromHeader(h string) bool {
+func uaModeFromHeader(h string) string {
 	for _, part := range strings.Split(h, ";") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) == 2 && kv[0] == "nwg_ua" && kv[1] == "desktop" {
-			return true
+		if len(kv) == 2 && kv[0] == "nwg_ua" {
+			switch kv[1] {
+			case uaDesktop, uaMobile:
+				return kv[1]
+			case "1":
+				return uaDesktop
+			case "0":
+				return uaMobile
+			}
 		}
 	}
-	return false
+	return uaNative
 }
 
 // mergeCookie 把浏览器带上来的 Cookie 与服务端 jar 里的 cookie 合并后再发给上游。
@@ -108,7 +149,7 @@ func mergeCookie(clientCookie, jarCookie string) string {
 type Proxy struct {
 	jar    *CookieJar
 	client *http.Client
-	tr     *http.Transport // WS 升级要用同一套 Transport
+	tr     http.RoundTripper // WS 升级要用同一套 Transport
 }
 
 // 绿联桌面给第三方应用套的那层链接包装前缀，见下方 404 兜底的说明。
@@ -117,6 +158,57 @@ const redirectWrapper = "ugreen/v1/desktop/redirect/"
 var hopHeaders = []string{
 	"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+
+// httpsDialFallback：局域网里很多管理口（QWRT 的 ttyd:7681、部分路由后台）只开明文
+// HTTP。上游页面按协议相对写法或 https 写法拼出来的地址，一旦按 https 连过去就是
+// TLS 握手失败，页面上表现为空白/转圈。这里只在"私网 + 不是访问网关自己"的前提下，
+// https 失败后换 http 再试一次，域名的 https 站点不受影响。
+type httpsFallbackRT struct{ base *http.Transport }
+
+func isPrivateHostPort(hp string) bool {
+	h := hp
+	if i := strings.LastIndex(h, ":"); i > 0 {
+		h = h[:i]
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	if ip.IsPrivate() {
+		return true
+	}
+	if ip.To4() != nil && ip.To4()[0] == 169 && ip.To4()[1] == 254 {
+		return true
+	}
+	return false
+}
+
+type httpSchemeCtxKey struct{}
+
+func (f httpsFallbackRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := f.base.RoundTrip(r)
+	if err == nil || r.URL == nil || r.URL.Scheme != "https" {
+		return resp, err
+	}
+	if r.Context().Value(httpSchemeCtxKey{}) != nil || !isPrivateHostPort(r.URL.Host) {
+		return resp, err
+	}
+	log.Printf("[nwg] https->http 回落 %s", r.URL.Host)
+	nr := r.Clone(context.WithValue(r.Context(), httpSchemeCtxKey{}, true))
+	u := *r.URL
+	u.Scheme = "http"
+	nr.URL = &u
+	nr.Host = u.Host
+	return f.base.RoundTrip(nr)
 }
 
 func NewProxy(jar *CookieJar, insecure bool) *Proxy {
@@ -135,9 +227,10 @@ func NewProxy(jar *CookieJar, insecure bool) *Proxy {
 		DisableCompression:    true, // 自己控制压缩，才能改写 HTML
 		ForceAttemptHTTP2:     false,
 	}
+	rt := httpsFallbackRT{base: tr}
 	return &Proxy{
 		jar: jar,
-		tr:  tr,
+		tr:  rt,
 		client: &http.Client{
 			Transport: tr,
 			Timeout:   0, // 视频与固件下载需要长连接
@@ -195,6 +288,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p.serve(w, r, marker, seg, rest, origin)
+}
+
+// ServeRoot 单目标根路径模式：不生成 /api/p/ 前缀，整站路径原样转发到 origin。
+// 给"只认根地址"的客户端用（例如只能填 https://host:port 的第三方 App）。
+func (p *Proxy) ServeRoot(w http.ResponseWriter, r *http.Request, origin string) {
+	p.serve(w, r, "", "", strings.TrimPrefix(r.URL.Path, "/"), origin)
+}
+
+func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, marker, seg, rest, origin string) {
+
 	// 记住"这个客户端最近在代理哪个上游"。没有 Service Worker 时（手机开 VPN 很常见，
 	// SW 注册/接管会失败）页面里会冒出干净路径（登录后的 /login、/desktop、/p…），
 	// 这些请求由浏览器直接发到网关根，网关不知道它属于哪个上游 → 落到本应用首页，
@@ -247,8 +351,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// seg 里带 "d|" 标记 = 这个应用要求电脑版 UA；用内部请求头传给下游，
 	// 出站前会在 Director 里删掉，不会带到上游。
-	if isDesktopSeg(seg) {
-		r.Header.Set("X-Nwg-Force-UA", "desktop")
+	if m := uaModeFromSeg(seg); m != "" {
+		r.Header.Set("X-Nwg-Force-UA", m)
 	}
 
 	// 自代理护栏：目标就是本应用自己时直接拒绝。
@@ -605,10 +709,28 @@ func (p *Proxy) fetchRootHTML(r *http.Request, origin, host string) ([]byte, boo
 // 都会继续带标记，不需要额外传参就能让整个站点的子资源都走电脑 UA。
 const desktopSegPrefix = "d|"
 
+// mobileSegPrefix 同理，表示这个应用要按手机版 UA 访问。
+const mobileSegPrefix = "m|"
+
 // isDesktopSeg 判断 seg 是否携带“电脑版”标记。
 func isDesktopSeg(seg string) bool {
 	b, err := base64.RawURLEncoding.DecodeString(seg)
 	return err == nil && bytes.HasPrefix(b, []byte(desktopSegPrefix))
+}
+
+// uaModeFromSeg 读出 seg 里携带的 UA 标识，没标记返回空串（交给 cookie / 默认）。
+func uaModeFromSeg(seg string) string {
+	b, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		return ""
+	}
+	if bytes.HasPrefix(b, []byte(desktopSegPrefix)) {
+		return uaDesktop
+	}
+	if bytes.HasPrefix(b, []byte(mobileSegPrefix)) {
+		return uaMobile
+	}
+	return ""
 }
 
 func decodeOrigin(seg string) (string, error) {
@@ -616,7 +738,7 @@ func decodeOrigin(seg string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s := strings.TrimPrefix(string(b), desktopSegPrefix)
+	s := strings.TrimPrefix(strings.TrimPrefix(string(b), desktopSegPrefix), mobileSegPrefix)
 	if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
 		return "", errBadTarget
 	}
@@ -651,11 +773,15 @@ func (p *Proxy) serveWS(w http.ResponseWriter, r *http.Request, target, host str
 			req.URL.RawQuery = u.RawQuery
 			// 上游按 Host 做校验，这里还原成目标自己的主机名
 			req.Host = host
-	fixForwardSiteHeaders(req, u, host)
+			fixForwardSiteHeaders(req, u, host)
 			req.Header.Del("Ugreen-App-Proxy-Target")
 			req.Header.Del("Ugreen-App-Proxy-Type")
 			req.Header.Del("X-Nwg-Force-UA")
-			applyUA(req.Header, forceDesk || uaModeFromHeader(origCookie))
+			wsUA := uaModeFromHeader(origCookie)
+			if forceDesk {
+				wsUA = uaDesktop
+			}
+			applyUA(req.Header, wsUA)
 			if ck := mergeCookie(origCookie, p.jar.Get(cookieKey(host))); ck != "" {
 				req.Header.Set("Cookie", ck)
 			}

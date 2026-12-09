@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>LANBrowser</title>
-<link rel="stylesheet" href="/css/style.css?v=0167">
+<link rel="stylesheet" href="/css/style.css?v=0233">
 </head>
 <body>
 
@@ -142,12 +142,23 @@
       </svg>
       显示最近访问
     </button>
-    <button type="button" data-act="uaMode" id="menuUAMode">
+    <div class="menu-ua">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
         <rect x="1.8" y="3" width="12.4" height="8.2" rx="1.6"/>
         <path d="M4.6 13.2h6.8"/>
       </svg>
-      <span id="uaLabel">访问电脑版：关</span>
+      <div class="ualine">
+        <button type="button" data-uaopt="native">原生</button>
+        <button type="button" data-uaopt="desktop">电脑</button>
+        <button type="button" data-uaopt="mobile">手机</button>
+      </div>
+    </div>
+    <button type="button" data-act="rootcfg" id="menuRootCfg">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2.4 3.2h11.2v9.6H2.4z"/>
+        <path d="M2.4 6.4h11.2M6.2 6.4v6.4"/>
+      </svg>
+      <span>根路径目标</span>
     </button>
     <button type="button" data-act="vmouse" id="menuVMouse">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
@@ -279,24 +290,40 @@
     </label>
     <p class="hint">开启后由 NAS 转发，外网（UGREENlink / DDNS）也能打开内网设备；关闭则浏览器直连，适合公网可访问的地址。</p>
 
-    <label class="check">
-      <input type="checkbox" id="appDesktop">
-      <span>访问电脑版</span>
-    </label>
-    <p class="hint">打开这个应用时按电脑浏览器（Windows Chrome）的 UA 请求，绿联云桌面、部分后台会按电脑版渲染；只对这一个应用生效。</p>
+    <p class="sheet-label">UA 选择</p>
+    <div class="mode-row">
+      <label class="mode-opt"><input type="radio" name="appUA" value="native" id="uaNative" checked>
+        <span><b>原生</b><i>用浏览器自带 UA，不做伪装</i></span></label>
+      <label class="mode-opt"><input type="radio" name="appUA" value="desktop" id="uaDesktop">
+        <span><b>电脑</b><i>Windows Chrome，绿联云桌面等后台按电脑版渲染</i></span></label>
+      <label class="mode-opt"><input type="radio" name="appUA" value="mobile" id="uaMobile">
+        <span><b>手机</b><i>Android Chrome，部分站点会切到手机版布局</i></span></label>
+    </div>
+    <p class="hint">只对这一个应用生效；工具条里的 UA 图标是全局默认。</p>
 
     <p class="sheet-label">打开方式</p>
     <div class="mode-row">
       <label class="mode-opt"><input type="radio" name="appMode" value="top" id="modeTop">
-        <span><b>整页打开</b><i>应用直接占满窗口，没有多标签，也不会被 frame-bust 弹出</i></span></label>
+        <span><b>整页打开</b><i>应用直接占满窗口；不受 iframe 限制，兼容性最好</i></span></label>
       <label class="mode-opt"><input type="radio" name="appMode" value="inline" id="modeInline">
-        <span><b>页内嵌入</b><i>嵌在面板里显示，可多标签；少数站点会跳出面板变整页</i></span></label>
+        <span><b>页内嵌入</b><i>在网关里用 iframe 打开；部分站点受 X-Frame-Options / CSP 限制会打不开</i></span></label>
     </div>
 
     <button type="button" id="sheetOk" class="sheet-primary">确定</button>
   </div>
 </div>
 
-<script src="/js/app.js?v=0223"></script>
+<div class="rootdlg hidden" id="rootDlg">
+  <div class="rootdlg-card">
+    <div class="rootdlg-title">根路径模式目标</div>
+    <input id="rootTarget" type="text" inputmode="url" autocomplete="off" placeholder="如 http://192.168.2.1:5666">
+    <div class="rootdlg-actions">
+      <button type="button" id="rootCancel">取消</button>
+      <button type="button" class="primary" id="rootSave">保存</button>
+    </div>
+  </div>
+</div>
+<script src="/js/app.js?v=0230"></script>
+
 </body>
 </html>

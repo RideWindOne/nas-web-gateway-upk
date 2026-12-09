@@ -31,6 +31,29 @@ const (
 	pbkdf2KeyLn = 32
 )
 
+// authBase 是登录/初始化页的挂载前缀。普通模式是 uiBase（通常是空），
+// 根路径模式下上游占用了 / 和 /login，导航页的认证就挂到 /__ui 底下。
+var authBasePath = ""
+
+// authBaseFn 由 main 注入：根路径模式（上游占着 /、/login）下返回 /__ui，
+// 让网关自己的登录/初始化页退到 /__ui 底下，其余情况返回空。
+var authBaseFn func() string
+
+func authBase() string {
+	if authBaseFn != nil {
+		if b := authBaseFn(); b != "" {
+			return b
+		}
+	}
+	if authBasePath != "" {
+		return authBasePath
+	}
+	return uiBase
+}
+
+// authPath 拼出认证页的绝对路径，例如 /__ui/login。
+func authPath(p string) string { return authBase() + p }
+
 type authData struct {
 	User     string           `json:"user"`
 	Salt     string           `json:"salt"`
@@ -219,7 +242,7 @@ func (a *authStore) Wrap(next http.Handler) http.Handler {
 
 		// 已经登录的人不应该再看到登录页：撞到 /login、/setup 一律送回首页。
 		if a.authed(r) && (lp == "/login" || lp == "/setup") {
-			http.Redirect(w, r, uiBase+"/", http.StatusFound)
+			http.Redirect(w, r, authPath("/"), http.StatusFound)
 			return
 		}
 
@@ -247,7 +270,7 @@ func (a *authStore) Wrap(next http.Handler) http.Handler {
 			if isDocRequest(r) {
 				// 不带 next：这个 302 的目标本身可能又被代理成 /api/p/<seg>/login，
 				// 再拼 next 就会一层层套娃并把循环放大。登录后统一回首页最稳。
-				http.Redirect(w, r, uiBase+"/login?__nwg_home=1", http.StatusFound)
+				http.Redirect(w, r, authPath("/login")+"?__nwg_home=1", http.StatusFound)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -259,10 +282,10 @@ func (a *authStore) Wrap(next http.Handler) http.Handler {
 		ready := a.ready()
 		a.mu.Unlock()
 		if !ready {
-			http.Redirect(w, r, uiBase+"/setup", http.StatusFound)
+			http.Redirect(w, r, authPath("/setup"), http.StatusFound)
 			return
 		}
-		http.Redirect(w, r, uiBase+"/login?next="+queryEscape(r.URL.RequestURI()), http.StatusFound)
+		http.Redirect(w, r, authPath("/login")+"?next="+queryEscape(r.URL.RequestURI()), http.StatusFound)
 	})
 }
 
@@ -326,14 +349,14 @@ func writeAuthPage(w http.ResponseWriter, title, heading, sub, form, errMsg stri
 
 func (a *authStore) SetupHandler(w http.ResponseWriter, r *http.Request) {
 	if !a.enabled {
-		http.Redirect(w, r, uiBase+"/", http.StatusFound)
+		http.Redirect(w, r, authPath("/"), http.StatusFound)
 		return
 	}
 	a.mu.Lock()
 	ready := a.ready()
 	a.mu.Unlock()
 	if ready {
-		http.Redirect(w, r, uiBase+"/login", http.StatusFound)
+		http.Redirect(w, r, authPath("/login"), http.StatusFound)
 		return
 	}
 	if r.Method == http.MethodPost {
@@ -368,14 +391,14 @@ func (a *authStore) SetupHandler(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 		log.Printf("[nwg] auth: admin account %q created", user)
 		a.newSession(w, r)
-		http.Redirect(w, r, uiBase+"/", http.StatusFound)
+		http.Redirect(w, r, authPath("/"), http.StatusFound)
 		return
 	}
 	writeAuthPage(w, "初始化", "设置管理员账号", "首次使用，先设置登录账号", setupForm("", ""), "")
 }
 
 func setupForm(user, errMsg string) string {
-	return `<form method="post" action="` + uiBase + `/setup">
+	return `<form method="post" action="` + authPath("/setup") + `">
 <label>用户名</label><input name="user" autocomplete="username" value="` + html.EscapeString(user) + `" autofocus>
 <label>密码</label><input name="password" type="password" autocomplete="new-password">
 <label>确认密码</label><input name="password2" type="password" autocomplete="new-password">
@@ -385,19 +408,19 @@ func setupForm(user, errMsg string) string {
 
 func (a *authStore) LoginHandler(w http.ResponseWriter, r *http.Request) {
 	if !a.enabled {
-		http.Redirect(w, r, uiBase+"/", http.StatusFound)
+		http.Redirect(w, r, authPath("/"), http.StatusFound)
 		return
 	}
 	a.mu.Lock()
 	ready := a.ready()
 	a.mu.Unlock()
 	if !ready {
-		http.Redirect(w, r, uiBase+"/setup", http.StatusFound)
+		http.Redirect(w, r, authPath("/setup"), http.StatusFound)
 		return
 	}
 	next := r.URL.Query().Get("next")
 	if next == "" || !strings.HasPrefix(next, "/") {
-		next = uiBase + "/"
+		next = authPath("/")
 	}
 	if r.Method == http.MethodPost {
 		user := strings.TrimSpace(r.FormValue("user"))
@@ -415,7 +438,7 @@ func (a *authStore) LoginHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func loginForm(user, next string) string {
-	return `<form method="post" action="` + uiBase + `/login">
+	return `<form method="post" action="` + authPath("/login") + `">
 <input type="hidden" name="next" value="` + html.EscapeString(next) + `">
 <label>用户名</label><input name="user" autocomplete="username" value="` + html.EscapeString(user) + `" autofocus>
 <label>密码</label><input name="password" type="password" autocomplete="current-password">
@@ -424,5 +447,5 @@ func loginForm(user, next string) string {
 
 func (a *authStore) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 	a.dropSession(w, r)
-	http.Redirect(w, r, uiBase+"/login", http.StatusFound)
+	http.Redirect(w, r, authPath("/login"), http.StatusFound)
 }

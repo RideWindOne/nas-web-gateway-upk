@@ -7,7 +7,12 @@
   if ('serviceWorker' in navigator &&
       (location.protocol === 'https:' || location.hostname === 'localhost' ||
        location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('/sw.js?v=0089', { scope: '/' }).then(function () {
+    if (window.__NWG_NO_SW__) return;
+    // 根路径模式下整个 origin 的 "/" 属于目标站点，SW 一接管就会把根路径导航
+    // 当成"某个上游的干净路径"改写掉，用户就再也进不去目标页面。这种模式不需要
+    // SW（导航页的 iframe 会自动退化成 /api/p/ 前缀地址），因此直接注销。
+    function regSW() {
+    navigator.serviceWorker.register((window.__NWG_BASE__ || '') + '/sw.js?v=0100', { scope: (window.__NWG_BASE__ || '') + '/' || '/' }).then(function () {
       // 告诉 SW：这个 client 是本应用主页面，它的 /、/css、/js 不能被当成上游页面转发
       navigator.serviceWorker.ready.then(function (r) {
         var w = navigator.serviceWorker.controller || (r && r.active);
@@ -18,6 +23,14 @@
         if (w) w.postMessage({ __nwg: 'app' });
       });
     }).catch(function () {});
+    }
+    fetch('/api/root').then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.root) {
+        navigator.serviceWorker.getRegistration().then(function (reg) { if (reg) reg.unregister(); });
+        return;
+      }
+      regSW();
+    }).catch(function () { regSW(); });
   }
 
   // 单文档模式总开关：应用直接在当前窗口打开（顶层文档），不再放进 iframe 面板。
@@ -74,6 +87,11 @@
   var modeInline = document.getElementById('modeInline');
   var colorsEl = document.getElementById('colors');
 
+  // 飞牛统一网关把应用挂在 /app/<name>/ 下：页面里的根绝对路径要补前缀，
+  // 否则 /api/* 会打到飞牛自己身上（导航空白、保存失败、UA/根路径菜单不渲染）。
+  var BASE = window.__NWG_BASE__ || '';
+  function B(p) { return BASE + p; }
+
   var layout = localStorage.getItem('nwg.layout') === 'split' ? 'split' : 'single';
   var drawerMode = 'history';
   var appsCache = [];
@@ -98,8 +116,10 @@
 
   // seg 里带 "d|" 前缀 = 这个站点要走电脑版 UA（后端据此强制桌面 UA，
   // 页面里改写出来的所有子资源地址会继承同一个 seg）。
-  function segOf(origin, desktop) {
-    return b64u((desktop ? 'd|' : '') + origin);
+  // seg 前缀携带 UA 意图：d| = 电脑版，m| = 手机版，无前缀 = 原生。
+  function segOf(origin, ua) {
+    var p = (ua === 'desktop') ? 'd|' : (ua === 'mobile' ? 'm|' : '');
+    return b64u(p + origin);
   }
 
   // 一个地址对应的「网页应用」记录。地址栏输入、历史/最近访问点开时，
@@ -142,22 +162,32 @@
     return 'nwg.desktop.' + originOf(bare(n));
   }
 
-  function rememberDesk(n, on) {
+  function rememberUA(n, ua) {
     try {
-      if (on) localStorage.setItem(deskPrefKey(n), '1');
+      if (ua === 'desktop') localStorage.setItem(deskPrefKey(n), '1');
+      else if (ua === 'mobile') localStorage.setItem(deskPrefKey(n), '2');
       else localStorage.removeItem(deskPrefKey(n));
     } catch (e) { /* 隐私模式下忽略 */ }
   }
 
-  function desktopFor(raw) {
+  function appUA(a) {
+    if (!a) return 'native';
+    if (a.ua === 'desktop' || a.ua === 'mobile' || a.ua === 'native') return a.ua;
+    return a.desktop ? 'desktop' : 'native';
+  }
+
+  function uaFor(raw) {
     var n = normalize(raw);
-    if (!n) return false;
+    if (!n) return 'native';
     var a = appFor(n);
-    if (a && a.desktop) return true;
+    var au = appUA(a);
+    if (au === 'desktop' || au === 'mobile') return au;
     try {
-      if (localStorage.getItem(deskPrefKey(n)) === '1') return true;
+      var v = localStorage.getItem(deskPrefKey(n));
+      if (v === '1') return 'desktop';
+      if (v === '2') return 'mobile';
     } catch (e) { /* 忽略 */ }
-    return false;
+    return 'native';
   }
 
   // ---------- 地址解析：唯一出口 ----------
@@ -199,6 +229,16 @@
 
     var u;
     try { u = new URL(s); } catch (e1) { return s; }
+
+    // 1.5) 上游页面用回环地址拼自己家的服务（QWRT 的 ttyd :7681 就是这种）：
+    //      直接代理会打到 NAS 本机 → connection refused。换回发起方主机，端口保留。
+    if (/^(127\.0\.0\.1|localhost|::1)$/i.test(u.hostname) && ctx && ctx.srcOrigin) {
+      var bo;
+      try { bo = new URL(ctx.srcOrigin); } catch (e3) { bo = null; }
+      if (bo && !/^(127\.0\.0\.1|localhost|::1)$/i.test(bo.hostname)) {
+        return bo.protocol + '//' + bo.hostname + (u.port ? ':' + u.port : '') + u.pathname + u.search + u.hash;
+      }
+    }
 
     // 2) 绿联远程中继域名（app-xxx.ugapp.link:端口）→ 本机可达地址
     if (/\.ugapp\.link$/i.test(u.hostname) && u.port && u.port !== '443') {
@@ -257,13 +297,13 @@
     return location.protocol === 'https:' || h === 'localhost' || h === '127.0.0.1' || h === '::1';
   }
 
-  function proxySrc(fullURL, desktop) {
+  function proxySrc(fullURL, ua) {
     var u;
     try { u = new URL(fullURL); } catch (e) { return null; }
     var origin = u.origin;
     var rest = fullURL.slice(origin.length) || '/';
     if (rest.charAt(0) !== '/') rest = '/' + rest;
-    return '/api/p/' + segOf(origin, desktop) + rest;
+    return '/api/p/' + segOf(origin, ua) + rest;
   }
 
   // 私网目标才值得走 NAS 转发；公网站点本来就可达，代理逐条改写反而会打乱它。
@@ -283,7 +323,7 @@
 
   // ---------- 后端接口 ----------
   function api(path, opts) {
-    return fetch(path, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts || {}))
+    return fetch(B(path), Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts || {}))
       .then(function (r) { return r.ok ? r.json() : []; })
       .catch(function () { return []; });
   }
@@ -401,7 +441,7 @@
   function navigateTo(pane, url) {
     var frame = pane.querySelector('.pane-frame');
     if (!frame || !url) return;
-    var desktop = pane.dataset.desktop === '1';
+    var ua = pane.dataset.ua || 'native';
     if (pane.dataset.proxy === '1' && swReady() === false) {
       // SW 没接管时仍可用代理直链
     }
@@ -409,9 +449,9 @@
       // 和 addPane 同一条：先进引导页绑定归属，再跳干净路径，
       // 直接给 /api/p/<seg>/ 会让 SPA 第一帧停在带前缀的地址上。
       var pu = new URL(url);
-      frame.src = '/boot.html?seg=' + segOf(pu.origin, desktop) + '&path=' + encodeURIComponent((pu.pathname + pu.search + pu.hash) || '/');
+      frame.src = B('/boot.html') + '?seg=' + segOf(pu.origin, ua) + '&path=' + encodeURIComponent((pu.pathname + pu.search + pu.hash) || '/');
     } else {
-      frame.src = pane.dataset.proxy === '1' ? proxySrc(url, desktop) : url;
+      frame.src = pane.dataset.proxy === '1' ? B(proxySrc(url, ua)) : url;
     }
   }
 
@@ -838,9 +878,9 @@
     var url = resolveURL(rawURL, { srcOrigin: opts.srcOrigin || (activePane && activePane.dataset && activePane.dataset.origin) });
     if (!url) return null;
 
-    // 没显式指定时按地址去反查应用配置，这样历史/地址栏打开也继承「访问电脑版」
-    var desktop = opts.desktop === undefined ? desktopFor(url) : !!opts.desktop;
-    if (opts.desktop !== undefined) rememberDesk(url, desktop);
+    // 没显式指定时按地址去反查应用配置，这样历史/地址栏打开也继承该应用的 UA 选择
+    var ua = opts.ua === undefined ? uaFor(url) : opts.ua;
+    if (opts.ua !== undefined) rememberUA(url, ua);
     var proxy = opts.proxy === undefined
       ? (localStorage.getItem('nwg-proxyDefault') !== '0')
       : !!opts.proxy;
@@ -867,9 +907,11 @@
     // top.document 挂浮层、锚点坐标这些问题一次性消失；代价是没有多标签。
     var mode = opts.mode || modeOf(appFor(url));
     if (mode === 'top') {
-      var dt = proxy ? proxySrc(url, desktop) : url;
+      var dt = proxy ? B(proxySrc(url, ua)) : url;
       if (!dt) return null;
-      if (location.href === dt) return null;
+      var dtAbs = dt;
+      try { dtAbs = new URL(dt, location.origin).href; } catch (e) { dtAbs = dt; }
+      if (location.href === dtAbs) return null;
       location.href = dt;
       return null;
     }
@@ -879,9 +921,9 @@
         // 飞牛桌面点“相册”打开的是 /p，只跳 "/" 就会渲染成桌面自己。
         var pu = new URL(url);
         var rest = pu.pathname + pu.search + pu.hash;
-        src = '/boot.html?seg=' + segOf(pu.origin, desktop) + '&path=' + encodeURIComponent(rest || '/');
+        src = B('/boot.html') + '?seg=' + segOf(pu.origin, ua) + '&path=' + encodeURIComponent(rest || '/');
       } else {
-        src = proxySrc(url, desktop);
+        src = B(proxySrc(url, ua));
       }
     } else {
       src = url;
@@ -894,8 +936,8 @@
     pane.dataset.name = opts.name || hostOf(url);
     pane.dataset.proxy = proxy ? '1' : '0';
     pane.dataset.origin = u0.origin;
-    pane.dataset.desktop = desktop ? '1' : '0';
-    pane.dataset.seg = proxy && swReady() ? segOf(u0.origin, desktop) : '';
+    pane.dataset.ua = ua;
+    pane.dataset.seg = proxy && swReady() ? segOf(u0.origin, ua) : '';
 
     var head = document.createElement('div');
     head.className = 'pane-head';
@@ -1001,6 +1043,7 @@
         // 还在引导页（boot.html）等 Service Worker 接管时，地址栏不要跟着跳，
         // 否则会短暂显示 http://目标/boot.html?seg=...
         var isBoot = path.indexOf('boot.html') >= 0;
+        if (BASE && path.indexOf(BASE + '/') === 0) path = path.slice(BASE.length);
         var marker = pane.dataset.seg ? '/api/p/' + pane.dataset.seg : '';
         if (marker && path.indexOf(marker) === 0) {
           path = path.slice(marker.length) || '/';
@@ -1082,7 +1125,7 @@
     var url = normalize(raw);
     if (!url) return;
     var app = appFor(url);
-    var pane = addPane(url, app ? { proxy: app.proxy !== false, name: app.name, desktop: !!app.desktop } : {});
+    var pane = addPane(url, app ? { proxy: app.proxy !== false, name: app.name, ua: appUA(app) } : {});
     if (pane) activate(pane);
     urlInput.blur();
   }
@@ -1091,7 +1134,13 @@
   var recentHidden = false;
   // 访问电脑版：默认开。上游按桌面 UA 对待（绿联云 9999、LuCI 都要求桌面 UA），
   // 关掉后按移动端 UA 访问，个别站点会切到手机版页面。开关用本域 cookie 传给后端。
-  var desktopUA = localStorage.getItem('nwg-desktopUA') === '1';
+  // 全局 UA：原生（浏览器自带，默认）/ 电脑 / 手机
+  var uaMode = 'native';
+  try {
+    var _um = localStorage.getItem('nwg-ua-mode');
+    if (_um === 'desktop' || _um === 'mobile' || _um === 'native') uaMode = _um;
+    else if (localStorage.getItem('nwg-desktopUA') === '1') uaMode = 'desktop';
+  } catch (e) {}
   try { recentHidden = localStorage.getItem('nwg-hideRecent') === '1'; } catch (e) {}
   if (recentWrap) recentWrap.classList.toggle('hidden', recentHidden);
   if (recentHide) {
@@ -1154,8 +1203,8 @@
   // 新装/清空后自动带上两个常用入口（光猫、路由器），只需一次
   function seedDefaults(done) {
     var seed = [
-      { name: '光猫', note: '', url: 'http://192.168.1.1', color: PALETTE[1], proxy: true, desktop: false, mode: 'top' },
-      { name: '路由器', note: '', url: 'http://192.168.1.1', color: PALETTE[6], proxy: true, desktop: false, mode: 'top' }
+      { name: '光猫', note: '', url: 'http://192.168.1.1', color: PALETTE[1], proxy: true, ua: 'native', mode: 'top' },
+      { name: '路由器', note: '', url: 'http://192.168.1.1', color: PALETTE[6], proxy: true, ua: 'native', mode: 'top' }
     ];
     var i = 0;
     (function next() {
@@ -1214,7 +1263,7 @@
       card.appendChild(note);
 
       card.addEventListener('click', function () {
-        addPane(app.url, { proxy: app.proxy !== false, name: app.name, desktop: !!app.desktop });
+        addPane(app.url, { proxy: app.proxy !== false, name: app.name, ua: appUA(app) });
       });
 
       appsEl.appendChild(card);
@@ -1255,7 +1304,10 @@
     appName.value = app ? app.name : '';
     appNote.value = app ? (app.note || '') : '';
     appProxy.checked = app ? app.proxy !== false : true;
-    if (appDesktop) appDesktop.checked = !!(app && app.desktop);
+    var au = appUA(app);
+    Array.prototype.forEach.call(document.getElementsByName('appUA'), function (r) {
+      r.checked = (r.value === au);
+    });
     editColor = (app && app.color) || PALETTE[1];
 
     var mode = app ? modeOf(app) : modeOf(null);
@@ -1294,7 +1346,10 @@
       note: appNote.value.trim(),
       color: editColor,
       proxy: appProxy.checked,
-      desktop: !!(appDesktop && appDesktop.checked),
+      ua: (function () {
+        var r = document.querySelector('input[name="appUA"]:checked');
+        return r ? r.value : 'native';
+      })(),
       mode: (modeInline && modeInline.checked) ? 'inline' : 'top'
     };
   }
@@ -1532,22 +1587,91 @@
   });
 
   function applyUA() {
-    try { localStorage.setItem('nwg-desktopUA', desktopUA ? '1' : '0'); } catch (e) {}
-    document.cookie = 'nwg_ua=' + (desktopUA ? 'desktop' : 'mobile') + '; path=/; max-age=31536000';
-    var lb = document.getElementById('uaLabel');
-    if (lb) lb.textContent = '访问电脑版：' + (desktopUA ? '开' : '关');
+    try { localStorage.setItem('nwg-ua-mode', uaMode); } catch (e) {}
+    document.cookie = 'nwg_ua=' + uaMode + '; path=/; max-age=31536000';
+    Array.prototype.forEach.call(document.querySelectorAll('[data-uaopt]'), function (b) {
+      b.classList.toggle('on', b.dataset.uaopt === uaMode);
+    });
   }
   applyUA();
+  (function () {
+    var rt = document.getElementById('rootTarget');
+    var sv = document.getElementById('rootSave');
+    var dlg = document.getElementById('rootDlg');
+    var cfg = document.getElementById('menuRootCfg');
+    var lab = document.getElementById('rootValLabel');
+    var cancel = document.getElementById('rootCancel');
+    if (!rt || !dlg || !cfg) return;
+    function showLabel(v) {
+      if (lab) lab.textContent = v ? v.replace(/^https?:\/\//, '') : '未设置';
+    }
+    function loadRoot() {
+      fetch('/api/root').then(function (r) { return r.json(); }).then(function (d) {
+        var v = d && typeof d.root === 'string' ? d.root : '';
+        rt.value = v;
+        showLabel(v);
+      }).catch(function () {});
+    }
+    function openDlg() {
+      dlg.classList.remove('hidden');
+      setTimeout(function () { rt.focus(); }, 60);
+    }
+    function closeDlg() { dlg.classList.add('hidden'); }
+    function saveRoot() {
+      fetch('/api/root', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ root: rt.value.trim() })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        var v = d && typeof d.root === 'string' ? d.root : rt.value.trim();
+        rt.value = v;
+        showLabel(v);
+        if (sv) { sv.textContent = '已保存'; setTimeout(function () { sv.textContent = '保存'; }, 1200); }
+        if (v) {
+          // 开了根路径：把 SW 摘掉，保证 "/" 原样落到目标站点
+          navigator.serviceWorker.getRegistration().then(function (reg) { if (reg) reg.unregister(); });
+        } else {
+          var rg = navigator.serviceWorker.register((window.__NWG_BASE__ || '') + '/sw.js?v=0100', { scope: (window.__NWG_BASE__ || '') + '/' || '/' });
+          if (rg && rg.then) rg.then(function () {
+            navigator.serviceWorker.ready.then(function (r) {
+              var w = navigator.serviceWorker.controller || (r && r.active);
+              if (w) w.postMessage({ __nwg: 'app' });
+            });
+          });
+        }
+        setTimeout(closeDlg, 600);
+      }).catch(function () {});
+    }
+    loadRoot();
+    cfg.addEventListener('click', function (e) { e.stopPropagation(); openDlg(); });
+    if (sv) sv.addEventListener('click', function (e) { e.stopPropagation(); saveRoot(); });
+    if (cancel) cancel.addEventListener('click', function (e) { e.stopPropagation(); closeDlg(); });
+    dlg.addEventListener('click', function (e) { if (e.target === dlg) closeDlg(); });
+    rt.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); saveRoot(); }
+      if (e.key === 'Escape') { closeDlg(); }
+    });
+  })();
   (function () {
     var lb = document.getElementById('vMouseLabel');
     if (lb) lb.textContent = '虚拟鼠标：' + (vMouse ? '开' : '关');
   })();
 
   document.addEventListener('click', function (e) {
+    var dlgEl = document.getElementById('rootDlg');
+    if (dlgEl && dlgEl.contains(e.target)) return;
     if (!menu.contains(e.target) && !menuBtn.contains(e.target)) setMenu(false);
   });
 
   menu.addEventListener('click', function (e) {
+    var ub = e.target.closest('[data-uaopt]');
+    if (ub) {
+      uaMode = ub.dataset.uaopt;
+      applyUA();
+      setMenu(false);
+      Array.prototype.forEach.call(panesEl.querySelectorAll('.pane-frame'), function (f) { if (f.src) f.src = f.src; });
+      return;
+    }
     var btn = e.target.closest('button[data-act]');
     if (!btn) return;
     var act = btn.dataset.act;
@@ -1576,19 +1700,12 @@
     } else if (act === 'toggleProxy') {
       toggleProxyActive();
     } else if (act === 'logout') {
-      location.href = '/logout';
+      location.href = B('/logout');
     } else if (act === 'rotate') {
       rotOn = !rotOn;
       applyRot();
     } else if (act === 'fit') {
       fitZoom();
-    } else if (act === 'uaMode') {
-      desktopUA = !desktopUA;
-      applyUA();
-      // 已开的标签重新装载一遍，让新 UA 立刻生效
-      Array.prototype.forEach.call(panesEl.querySelectorAll('.pane-frame'), function (f) {
-        if (f.src) f.src = f.src;
-      });
     } else if (act === 'layout') {
       layout = layout === 'split' ? 'single' : 'split';
       localStorage.setItem('nwg.layout', layout);
@@ -1759,7 +1876,7 @@
         note: '',
         color: PALETTE[1],
         proxy: true,
-        desktop: !!(activePane && activePane.dataset.desktop === '1')
+        ua: (activePane && activePane.dataset.ua) || 'native'
       })
     }).then(loadApps);
   }
@@ -1921,13 +2038,13 @@
     // 代理路径最可靠：里面就写着上游 origin
     var viaProxy = originFromProxyPath(d.url) || originFromProxyPath(d.abs);
     if (viaProxy) {
-      addPane(viaProxy.origin + viaProxy.rest, { proxy: true, desktop: false, srcOrigin: srcOrigin });
+      addPane(viaProxy.origin + viaProxy.rest, { proxy: true, ua: 'native', srcOrigin: srcOrigin });
       return;
     }
     var pick = (typeof d.abs === 'string' && /^https?:\/\//i.test(d.abs)) ? d.abs
              : (typeof d.url === 'string' && /^https?:\/\//i.test(d.url)) ? d.url
              : (typeof d.url === 'string' && d.url ? d.url : null);
-    if (pick) { addPane(pick, { proxy: true, desktop: false, srcOrigin: srcOrigin }); return; }
+    if (pick) { addPane(pick, { proxy: true, ua: 'native', srcOrigin: srcOrigin }); return; }
   });
 
   applyLayout();
