@@ -160,7 +160,6 @@ var hopHeaders = []string{
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
 }
 
-
 // httpsDialFallback：局域网里很多管理口（QWRT 的 ttyd:7681、部分路由后台）只开明文
 // HTTP。上游页面按协议相对写法或 https 写法拼出来的地址，一旦按 https 连过去就是
 // TLS 握手失败，页面上表现为空白/转圈。这里只在"私网 + 不是访问网关自己"的前提下，
@@ -264,6 +263,96 @@ func isAssetPath(p string) bool {
 	return false
 }
 
+// loopbackHost 判断主机是不是回环（带上可能存在的端口）。
+func loopbackHost(host string) bool {
+	h := host
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	h = strings.Trim(h, "[]")
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// upstreamHostFromReferer 从 Referer 里的 /api/p/<seg>/… 取出真正的上游主机。
+func upstreamHostFromReferer(r *http.Request) string {
+	ref := r.Referer()
+	if ref == "" {
+		return ""
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return ""
+	}
+	i := strings.Index(u.Path, "/api/p/")
+	if i < 0 {
+		return ""
+	}
+	raw := u.Path[i+len("/api/p/"):]
+	seg := raw
+	if j := strings.Index(raw, "/"); j >= 0 {
+		seg = raw[:j]
+	}
+	o, err := decodeOrigin(seg)
+	if err != nil {
+		return ""
+	}
+	ou, err := url.Parse(o)
+	if err != nil {
+		return ""
+	}
+	return ou.Hostname()
+}
+
+// fixLoopbackOrigin 上游页面自己用 127.0.0.1/localhost 拼服务时（QWRT 的 ttyd :7681），
+// 代理照原样会打到网关本机。这里在服务端兜底：目标主机是回环、而 Referer 指出的
+// 上游主机不是回环，就把主机换成上游主机，端口与协议保持目标自己的。
+func fixLoopbackOrigin(r *http.Request, origin string) string {
+	u, err := url.Parse(origin)
+	if err != nil || !loopbackHost(u.Host) {
+		return origin
+	}
+	// 归属来源按可靠性排：Referer 里的 /api/p/<seg>、其次是 nwg_up cookie。
+	// 注意两处都可能"自己就是回环"（页面本身就在 /api/p/<127.0.0.1>/ 下、
+	// nwg_up 也存着同一条），所以取到的宿主是回环时要继续往后找，而不是直接放弃。
+	// 同一浏览器可能同时带多个 nwg_up（每个上游一条），要挑其中非回环的那条。
+	h := nonLoopbackHost(upstreamHostFromReferer(r))
+	if h == "" {
+		for _, ck := range r.Cookies() {
+			if ck.Name != upCookie || ck.Value == "" {
+				continue
+			}
+			if o, err := decodeOrigin(ck.Value); err == nil {
+				if ou, err := url.Parse(o); err == nil {
+					if v := nonLoopbackHost(ou.Hostname()); v != "" {
+						h = v
+						break
+					}
+				}
+			}
+		}
+	}
+	if h == "" {
+		log.Printf("[nwg] loopback 未解析 target=%q referer=%q nwg_up=%q dest=%q",
+			origin, r.Referer(), r.Header.Get("Cookie"), r.Header.Get("Sec-Fetch-Dest"))
+		return origin
+	}
+	port := u.Port()
+	if port != "" {
+		u.Host = net.JoinHostPort(h, port)
+	} else {
+		u.Host = h
+	}
+	return u.String()
+}
+
+// nonLoopbackHost 只回非回环的主机名，回环或空一律返回 ""，方便"继续找下一条"。
+func nonLoopbackHost(h string) string {
+	if h == "" || loopbackHost(h) {
+		return ""
+	}
+	return h
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	marker := ""
 	switch {
@@ -287,6 +376,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad target: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	origin = fixLoopbackOrigin(r, origin)
 
 	p.serve(w, r, marker, seg, rest, origin)
 }
@@ -318,7 +408,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, marker, seg, rest,
 		// 生成的前缀，上游应用不可能自己吐这条路径；一旦出现第二层，只可能是注入
 		// 脚本或应用在“已带前缀的地址”上又补了一次（曾出现 .../8000/api/p/<seg>/…，
 		// 上游直接 404 → 白屏）。相同上游的剥法不变，不同上游的也剥，保留最外层。
-		if _, e2 := decodeOrigin(nxt); e2 == nil {
+		if o2, e2 := decodeOrigin(nxt); e2 == nil {
+			// 嵌套前缀以最内层为准：最内层才是页面真正要访问的上游。
+			// 例：LuCI 的 TTYD 终端 iframe 被注入脚本改写成 /api/p/<7681>/，
+			// 外层又套了 LuCI 自己的前缀，留外层就会把 :7681 的 WS 打到 LuCI 上 404。
+			origin, seg = o2, nxt
 			rest = after
 			continue
 		}
@@ -326,7 +420,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, marker, seg, rest,
 	}
 
 	// 我们自己的资源被页面（或注入脚本的路径归一）误补了前缀时，会落到
-	// /api/p/<seg>/api/inject.js 这种地址上，再被当成上游路径转发 → 上游 404
+	// /api/p/<seg>/api/__nwg/inject.js 这种地址上，再被当成上游路径转发 → 上游 404
 	// → 注入脚本没加载 → 页面里所有根绝对路径都不补前缀 → 应用直接白屏。
 	// 这类路径永远属于网关自身，直接踢回本机地址。
 	if rest == "api/inject.js" || rest == "sw.js" || rest == "boot.html" {
@@ -473,8 +567,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, marker, seg, rest,
 	// 现在改成"转给浏览器"，只把 Domain 去掉、Path 归一到 /，并补 SameSite/Secure
 	// ——跨站嵌入（ugapp.link 里套 iframe）必须这么写，否则 cookie 不落地。
 	w.Header().Del("Set-Cookie")
+	tp := thirdPartyRequest(r)
 	for _, sc := range resp.Header.Values("Set-Cookie") {
-		if v := rewriteSetCookie(sc); v != "" {
+		if v := rewriteSetCookie(sc, tp, true); v != "" {
 			w.Header().Add("Set-Cookie", v)
 		}
 	}
@@ -541,7 +636,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, marker, seg, rest,
 	// 曾经改写的原因：飞牛 fnOS 的应用列表/令牌接口直接给出
 	// `http://172.30.2.126:16601/?token=…`，桌面点开会被交给新窗口，手机连不到 → 白窗。
 	// 但改写副作用更大：Lucky 这类应用的规则目标被改写成 /api/p/<seg>/…，界面显示被污染，
-	// 保存回填时把配置写坏。现在“点了能打开”交给 /api/inject.js 在调用那一刻改写。
+	// 保存回填时把配置写坏。现在“点了能打开”交给 /api/__nwg/inject.js 在调用那一刻改写。
 	if isJSONContentType(resp.Header.Get("Content-Type")) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		body = gunzipBytes(body, resp.Header.Get("Content-Encoding"))
@@ -555,7 +650,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, marker, seg, rest,
 		// 0155：JSON 一律原样透传，不再把里面的绝对地址改写成代理前缀。
 		// 理由：JSON 里的地址多半是业务数据（如 Lucky 的默认规则目标），改了既污染
 		// 界面显示，又会在保存回填时把配置写坏。需要“点了能打开”的地址，交给页面里的
-		// 运行时拦截（/api/inject.js）在调用那一刻改写。
+		// 运行时拦截（/api/__nwg/inject.js）在调用那一刻改写。
 		_ = marker
 		w.Header().Del("Content-Encoding")
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
@@ -915,7 +1010,52 @@ func markShell(body []byte) []byte {
 
 // rewriteSetCookie 把上游 cookie 改写成"浏览器当前域名可用"的形式：
 // 去掉 Domain（上游域名和我们不同）、Path 统一成 /、SameSite 放宽到 None 并加 Secure。
-func rewriteSetCookie(sc string) string {
+// thirdPartyRequest 判断这次请求是不是"跨站 iframe 里发出来的"。
+// 绿联桌面把应用放 app-xxx.ugapp.link 的 iframe 里，对 NAS 域名来说是跨站，
+// 浏览器按第三方 cookie 规则处理：光有 SameSite=None; Secure 已经不落地，
+// 必须再带 Partitioned（CHIPS）。直连 18089 这类第一方访问不受影响。
+func thirdPartyRequest(r *http.Request) bool {
+	if trustedByProxy(r) {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return true
+	}
+	if strings.Contains(r.Header.Get("Cookie"), "ugreen-proxy-token") {
+		return true
+	}
+	return false
+}
+
+// rewriteSetCookie 把上游的 Set-Cookie 改写成"网关域名下能活下来"的形态。
+//
+// 关键约束：Secure 只能在 https 页面上用。网关常常是内网 http 直连
+// （http://172.30.2.231:18092 这种），这时给它发 SameSite=None; Secure
+// 的 cookie，浏览器会直接拒收 —— Lucky 的登录 cookie 就是这样被丢掉的，
+// 表现是"登录成功但拿不到 App 信息 / 又弹回登录页"。
+// 所以 secure=false 时退化成 SameSite=Lax 且不加 Secure / Partitioned。
+// secureCtxKey 记录"浏览器到网关这一段是不是 https"。
+type secureCtxKey struct{}
+
+// isSecureRequest 判断浏览器到网关这一段是不是 https。
+// 内网 http 直连时返回 false —— 这时任何 Secure cookie 都会被浏览器丢弃，
+// 上游的会话 cookie 就永远落不了地（Lucky 登录后拿不到 App 信息即此）。
+func isSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") ||
+		strings.EqualFold(r.Header.Get("X-Forwarded-Scheme"), "https") ||
+		strings.EqualFold(r.Header.Get("X-Forwarded-Ssl"), "on") {
+		return true
+	}
+	return false
+}
+
+func rewriteSetCookie(sc string, partitioned bool, secure bool) string {
 	parts := strings.Split(sc, ";")
 	out := make([]string, 0, len(parts)+2)
 	hasSame, hasSecure := false, false
@@ -929,11 +1069,18 @@ func rewriteSetCookie(sc string) string {
 			}
 			if strings.HasPrefix(lower, "samesite=") {
 				hasSame = true
-				out = append(out, "SameSite=None")
+				if secure {
+					out = append(out, "SameSite=None")
+				} else {
+					out = append(out, "SameSite=Lax")
+				}
 				continue
 			}
 			if lower == "secure" {
 				hasSecure = true
+				if !secure {
+					continue
+				}
 			}
 			if t != "" {
 				out = append(out, t)
@@ -943,10 +1090,17 @@ func rewriteSetCookie(sc string) string {
 		out = append(out, t)
 	}
 	if !hasSame {
-		out = append(out, "SameSite=None")
+		if secure {
+			out = append(out, "SameSite=None")
+		} else {
+			out = append(out, "SameSite=Lax")
+		}
 	}
-	if !hasSecure {
+	if secure && !hasSecure {
 		out = append(out, "Secure")
+	}
+	if secure && partitioned {
+		out = append(out, "Partitioned")
 	}
 	parts2 := strings.Split(out[0], ";")
 	nameval := strings.TrimSpace(parts2[0])

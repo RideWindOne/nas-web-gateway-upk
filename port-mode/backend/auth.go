@@ -39,6 +39,14 @@ var authBasePath = ""
 // 让网关自己的登录/初始化页退到 /__ui 底下，其余情况返回空。
 var authBaseFn func() string
 
+var debugAuth = os.Getenv("NWG_DEBUG") != "" && os.Getenv("NWG_DEBUG") != "0"
+
+func debugf(format string, args ...interface{}) {
+	if debugAuth {
+		log.Printf("[nwg-dbg] "+format, args...)
+	}
+}
+
 func authBase() string {
 	if authBaseFn != nil {
 		if b := authBaseFn(); b != "" {
@@ -174,15 +182,25 @@ func (a *authStore) newSession(w http.ResponseWriter, r *http.Request) {
 	a.d.Sessions[sid] = time.Now().Add(sessTTL).Unix()
 	_ = a.save()
 	a.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessCookie,
-		Value:    sid,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   isHTTPS(r),
-		MaxAge:   int(sessTTL.Seconds()),
-	})
+	// 绿联桌面把应用装在一个跨站的 iframe（app-xxx.ugapp.link）里，浏览器已经
+	// 禁掉了普通第三方 cookie：Set-Cookie 出去了但浏览器不存，请求回来自始至终
+	// 只有 ugreen-proxy-token，于是登录永远进不去。CHIPS（Partitioned cookie）
+	// 正是为这种跨站 iframe 场景设计的，必须同时带 Secure + SameSite=None。
+	// 这里手写响应头，因为标准库字段不全且要保证顺序稳定。
+	if thirdPartyRequest(r) {
+		http.Header(w.Header()).Add("Set-Cookie", fmt.Sprintf(
+			"%s=%s; Path=/; Max-Age=%d; HttpOnly; Secure; SameSite=None; Partitioned",
+			sessCookie, sid, int(sessTTL.Seconds())))
+	} else {
+		http.SetCookie(w, &http.Cookie{
+			Name: sessCookie, Value: sid, Path: "/", HttpOnly: true,
+			SameSite: http.SameSiteLaxMode, Secure: isHTTPS(r),
+			MaxAge: int(sessTTL.Seconds()),
+		})
+	}
+	debugf("session created secure=%v host=%q proto=%q xfp=%q ua=%q",
+		isHTTPS(r), r.Host, r.Header.Get("X-Forwarded-Proto"), r.Header.Get("X-Forwarded-Proto"),
+		r.Header.Get("User-Agent"))
 }
 
 func (a *authStore) dropSession(w http.ResponseWriter, r *http.Request) {
@@ -192,10 +210,28 @@ func (a *authStore) dropSession(w http.ResponseWriter, r *http.Request) {
 		_ = a.save()
 		a.mu.Unlock()
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	if thirdPartyRequest(r) {
+		http.Header(w.Header()).Add("Set-Cookie", sessCookie+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned")
+	} else {
+		http.SetCookie(w, &http.Cookie{Name: sessCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	}
+}
+
+// 绿联桌面/网关代理会给每个应用域下发 ugreen-proxy-token，命中它就说明这次
+// 访问已经过了面板自己的登录（跨站 iframe 里我们的 cookie 存不下来，靠它兜底）。
+func trustedByProxy(r *http.Request) bool {
+	name := os.Getenv("NWG_TRUST_COOKIE")
+	if name == "" {
+		return false
+	}
+	_, err := r.Cookie(name)
+	return err == nil
 }
 
 func (a *authStore) authed(r *http.Request) bool {
+	if trustedByProxy(r) {
+		return true
+	}
 	c, err := r.Cookie(sessCookie)
 	if err != nil {
 		return false
@@ -211,7 +247,7 @@ func (a *authStore) authed(r *http.Request) bool {
 
 func (a *authStore) allowPath(p string) bool {
 	switch p {
-	case "/login", "/setup", "/logout", "/api/health", "/api/info", "/sw.js", "/boot.html", "/favicon.ico", "/__nwg_escape", "/api/__nwg_escape":
+	case "/login", "/setup", "/logout", "/api/ugreen/auth", "/api/__nwg/health", "/api/__nwg/info", "/sw.js", "/boot.html", "/favicon.ico", "/__nwg_escape", "/api/__nwg/escape":
 		return true
 	}
 	// 静态资源不拦：未登录时也要能取到样式/脚本，Service Worker 的更新请求
@@ -230,6 +266,10 @@ func (a *authStore) Wrap(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
+		debugf("hit %s %s host=%q referer=%q dest=%q xfp=%q cookie=%s authed=%v",
+			r.Method, r.URL.RequestURI(), r.Host, r.Header.Get("Referer"),
+			r.Header.Get("Sec-Fetch-Dest"), r.Header.Get("X-Forwarded-Proto"),
+			cookieNames(r.Header.Get("Cookie")), a.authed(r))
 		// base 部署（飞牛挂 /app/naswebgateway）时，Wrap 看到的是完整路径，
 		// 判断自家路由前先剥掉前缀。
 		lp := p
@@ -426,10 +466,13 @@ func (a *authStore) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		user := strings.TrimSpace(r.FormValue("user"))
 		pw := r.FormValue("password")
 		if a.checkPassword(user, pw) {
+			debugf("login OK user=%q host=%q next=%q", user, r.Host, next)
 			a.newSession(w, r)
 			http.Redirect(w, r, next, http.StatusFound)
 			return
 		}
+		debugf("login FAIL user=%q host=%q cookie=%s referer=%q",
+			user, r.Host, cookieNames(r.Header.Get("Cookie")), r.Header.Get("Referer"))
 		time.Sleep(300 * time.Millisecond)
 		writeAuthPage(w, "登录", "LANBrowser", "请登录后使用", loginForm(user, next), "用户名或密码不正确")
 		return

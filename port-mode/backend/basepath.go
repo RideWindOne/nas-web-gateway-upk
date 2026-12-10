@@ -109,23 +109,40 @@ func looksLikeAsset(urlPath string) bool {
 }
 
 // nestedInject 兼容“注入标签被页面 <base> 或网关前缀拼成更长的路径”的情况：
-// 例如 /api/p/<seg>/api/inject.js —— 直接重写成根路径交给 injectHandler，
+// 例如 /api/p/<seg>/api/__nwg/inject.js —— 直接重写成根路径交给 injectHandler，
 // 避免这一丢就整页没有注入（表现为裸 /websocket 直连上游、飞牛弹“连接已断开”）。
 func nestedInject(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
+		// 注意顺序：本中间件在 stripBase 之外，飞牛网关版进来的路径还带着 uiBase
+		// （/app/naswebgateway/api/p/<seg>/api/__nwg/escape），不先去掉就看不出嵌套，
+		// 会把网关接口当成上游路径转发 → 上游 404。这里只用于匹配，不动 r.URL 的原值。
+		if uiBase != "" && strings.HasPrefix(p, uiBase+"/") {
+			p = strings.TrimPrefix(p, uiBase)
+		}
 		// /api/p/<seg>/api/xxx —— 页面里的根绝对 /api/xxx 被注入脚本按前缀改写后多套了一层，
 		// 剥回根路径，否则客户端日志等接口一律 404（拿不到任何现场信息）。
 		if strings.HasPrefix(p, "/api/p/") {
 			rest := p[len("/api/p/"):]
 			if k := strings.Index(rest, "/"); k >= 0 {
-				if tail := rest[k+1:]; strings.HasPrefix(tail, "api/") {
+				// 只剥"网关自己的接口"，不能剥上游的 /api/*：
+				// 以前这里对任何 api/ 都剥，结果 Lucky 的 /api/__nwg/info、/api/modules/list
+				// 全被抬到网关根路径，落到网关自家路由上（返回 {"ok":true...}），
+				// 前端就报"获取 App 信息出错"；Unraid/kodbox 的 /api/* 同理全废。
+				// 现在网关接口统一在 /api/__nwg/ 下，只有这一段才需要剥回根。
+				if tail := rest[k+1:]; strings.HasPrefix(tail, "api/__nwg/") {
 					r.URL.Path = "/" + tail
 				}
 			}
 		}
-		if p := r.URL.Path; p != "/api/inject.js" && strings.HasSuffix(p, "/api/inject.js") {
-			r.URL.Path = "/api/inject.js"
+		if p != "/api/__nwg/inject.js" && strings.HasSuffix(p, "/api/__nwg/inject.js") {
+			r.URL.Path = "/api/__nwg/inject.js"
+		}
+		// 同理兜住逃逸页：老页面内存里仍是旧脚本时，esc() 会把地址拼成
+		// /api/p/<seg>/api/__nwg/escape（甚至再多一层），这里一律拉回网关根路径，
+		// 让它命中网关自己的逃逸路由，而不是被当成上游路径转发出去变 404。
+		if p != "/api/__nwg/escape" && strings.HasSuffix(p, "/api/__nwg/escape") {
+			r.URL.Path = "/api/__nwg/escape"
 		}
 		h.ServeHTTP(w, r)
 	})

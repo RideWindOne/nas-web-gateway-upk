@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,6 +31,11 @@ var (
 	// /api/p/x 而 404；必须按“上游文档目录”先算成根路径再补前缀。
 	reAttrDot = regexp.MustCompile(`(?i)(href|src|action|background|poster|data-src)\s*=\s*(["'])((?:\.\./)+)([^"']*)`)
 	reCSSDot  = regexp.MustCompile(`(?i)url\(\s*(["']?)((?:\.\./)+)([^"')]*)`)
+	// 导航字面量：location.replace('/x')、location.assign("/x")、location.href='/x'。
+	// 页面把跳转写死在函数里，<base> 和链接改写都覆盖不到；带挂载前缀部署
+	// （飞牛 /app/naswebgateway）时不补前缀，一句 location.replace('/Main/Browse?dir=/mnt')
+	// 就会解析到站点根，落到 nginx 自己的兜底 404。
+	reNavLit = regexp.MustCompile(`(?i)(location\s*\.\s*(?:replace|assign)\s*\(\s*|location\s*\.\s*href\s*=\s*)(["'])(/(?:[^/"'][^"']*)?)(["'])`)
 	// 正文里 URL 编码过的代理前缀（%2Fapi%2Fp%2F<seg>%2F，大小写混排也算）。
 	reEncPrefix = regexp.MustCompile(`(?i)%2Fapi%2Fp%2F[A-Za-z0-9_-]+(?:%2F)?`)
 )
@@ -43,35 +49,80 @@ var (
 // SW 收到后按 clientId 记住，之后页面跳到干净的 /login 这类根路径时，
 // 也能凭 clientId 把请求转回正确的上游。
 //
-// 顺带做地址净化：只要 SW 已经在控制这个标签，就把它从带前缀的路径
-// （/api/p/<seg>/xxx）换到干净路径（/xxx）。否则 SPA 的前端路由读到的是
-// "/api/p/<seg>/"，一条路由都匹配不上，直接渲染自己的 404 页——飞牛登录后
-// 跳回 redirect_uri 落到前缀上就是这个现象。
+// 顺带清掉地址上的 ?__nwg=<seg> 标记（该标记只是给 SW 认路用的，留在地址栏很难看）。
+//
+// 注意：这里刻意不再把带前缀的路径（/api/p/<seg>/xxx）换成干净路径（/xxx）。
+// 有些被代理的应用（ttyd 终端）在脚本加载时按 location.pathname 一次性拼定
+// WebSocket 地址，页面一旦被换到 "/"，它算出的 ws 就是 /ws（丢掉上游前缀），
+// 地址之后再变也不会重算，连接就会永久 1006 重连。前缀页保持前缀，路径与真实
+// 请求始终一致；SPA 的前端路由由 app.js 侧的“干净模式”单独处理。
 func bindScript(prefix string) string {
 	return `(function(){try{if(!navigator.serviceWorker)return;var P="` + prefix + `";` +
 		`var go=function(){var c=navigator.serviceWorker.controller;if(!c)return;` +
 		`try{c.postMessage({__nwg:"bind",prefix:P});}catch(e){}` +
-		`if(location.pathname.indexOf(P)===0){` +
-		`var tail=location.pathname.slice(P.length);` +
-		`var clean=(tail.charAt(0)==="/"?"":"/")+tail+location.search;` +
-		`location.replace(clean);}else{` +
 		`var q=location.search;if(q.indexOf("__nwg=")>=0){` +
 		`var qs=q.replace(/[?&]__nwg=[^&]*/,"").replace(/^&/,"?");` +
-		`try{history.replaceState(null,"",location.pathname+qs+location.hash);}catch(e){}}}};` +
+		`try{history.replaceState(null,"",location.pathname+qs+location.hash);}catch(e){}}};` +
 		`if(navigator.serviceWorker.controller){go();}` +
 		`else{navigator.serviceWorker.ready.then(go).catch(function(){});}` +
 		`navigator.serviceWorker.addEventListener("controllerchange",go);` +
 		`}catch(e){}})();`
 }
 
-// injectJS 生成注入脚本的完整源码，由 /api/inject.js 单独下发。
+// injectJS 生成注入脚本的完整源码，由 /api/__nwg/inject.js 单独下发。
 //
 //go:embed assets/inject.tpl.js
 var injectTpl string
 
-// injectJS 由 /api/inject.js 下发：单一模板 + 占位符替换，不再定点插补丁。
+// injectJS 由 /api/__nwg/inject.js 下发：单一模板 + 占位符替换，不再定点插补丁。
 // 地址规则只在模板的 resolve() 里定义一次，出口只在 INSTALLERS 表里安装一次。
-func injectJS(prefix, origin, baseDir, uaMode string, mount string, clean bool, auth bool) string {
+// spaShell 判断这份上游 HTML 是不是“客户端路由的 SPA 外壳”，作为路由补偿的通用判据。
+// 不用端口/主机白名单：那是设备指纹，换一台机器、换个端口就失效，也不通用。
+// 判据三项，全部来自文档本身：
+//  1. 有模块脚本 <script type="module">：只有现代打包产物（Vite/webpack5+）才会这么写；
+//  2. 要么带 modulepreload，要么带挂载点 id="app"/id="root"，要么正文很薄（外壳页）；
+//  3. 页面不是由服务端直出的整页（那种路由在服务端，前端不读 pathname）。
+//
+// 经典后台（Unraid / QWRT LuCI / ttyd 这类）没有模块脚本，一律不动。
+func spaShell(body []byte) bool {
+	if len(body) == 0 || len(body) > 80*1024 {
+		return false
+	}
+	low := bytes.ToLower(body)
+	if !bytes.Contains(low, []byte(`type="module"`)) {
+		return false
+	}
+	if bytes.Contains(low, []byte("modulepreload")) ||
+		bytes.Contains(low, []byte(`id="app"`)) ||
+		bytes.Contains(low, []byte(`id="root"`)) {
+		return true
+	}
+	return len(body) < 30*1024
+}
+
+// rcForcedeOn 用 env NWG_RC_HOSTS 强制给某些上游开启路由补偿（应急手段，不是主判据）。
+func rcForcedeOn(origin string) bool {
+	list := strings.TrimSpace(os.Getenv("NWG_RC_HOSTS"))
+	if list == "" || strings.EqualFold(list, "off") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	for _, s := range strings.Split(list, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if s == u.Host || s == u.Hostname() {
+			return true
+		}
+	}
+	return false
+}
+
+func injectJS(prefix, origin, baseDir, uaMode string, mount string, clean bool, auth bool, rc bool) string {
 	if uaMode != uaDesktop && uaMode != uaMobile {
 		uaMode = uaNative
 	}
@@ -83,11 +134,10 @@ func injectJS(prefix, origin, baseDir, uaMode string, mount string, clean bool, 
 		cleanFlag = "1"
 	}
 	code := injectTpl
+	code = strings.ReplaceAll(code, "__NWG_VER__", injectVer())
 	code = strings.ReplaceAll(code, "__NWG_PREFIX__", prefix)
 	code = strings.ReplaceAll(code, "__NWG_ORIGIN__", origin)
 	code = strings.ReplaceAll(code, "__NWG_UA_MODE__", uaMode)
-	miniFlag := "1" // 临时实验：只装 WS/ES/Worker 钩子，验证飞牛桌面能否正常启动
-	code = strings.ReplaceAll(code, "__NWG_MINI__", miniFlag)
 	code = strings.ReplaceAll(code, "__NWG_BASE__", baseDir)
 	code = strings.ReplaceAll(code, "__NWG_MOUNT__", mount)
 	code = strings.ReplaceAll(code, "__NWG_CLEAN__", cleanFlag)
@@ -96,6 +146,11 @@ func injectJS(prefix, origin, baseDir, uaMode string, mount string, clean bool, 
 		authFlag = "1"
 	}
 	code = strings.ReplaceAll(code, "__NWG_AUTH__", authFlag)
+	rcFlag := "0"
+	if rc && !strings.EqualFold(strings.TrimSpace(os.Getenv("NWG_RC_HOSTS")), "off") {
+		rcFlag = "1"
+	}
+	code = strings.ReplaceAll(code, "__NWG_RC__", rcFlag)
 	if clean {
 		// 干净路径下页面地址本来就是上游真实路径，不需要"从代理前缀跳到干净地址"，
 		// bindScript 那句 location.replace 反而会把页面跳出 SW scope。
@@ -309,9 +364,9 @@ func injectCleanHTML(body []byte, mount, baseDir, origin, uaMode string) []byte 
 	if uaMode != uaDesktop && uaMode != uaMobile {
 		uaMode = uaNative
 	}
-	inj := []byte(`<script src="` + "/api/inject.js" + `?p=` + url.QueryEscape(mount) +
+	inj := []byte(`<script src="` + withBase("/api/__nwg/inject.js") + `?p=` + url.QueryEscape(mount) +
 		`&m=` + url.QueryEscape(mount) + `&c=1` + `&ua=` + uaMode +
-		`&o=` + url.QueryEscape(origin) + `&d=` + url.QueryEscape(baseDir) + `&v=` + injectVer() + `&mini=1"></script>`)
+		`&o=` + url.QueryEscape(origin) + `&d=` + url.QueryEscape(baseDir) + `&v=` + injectVer() + `"></script>`)
 	if vm := viewportMeta(body); vm != nil {
 		inj = append(append([]byte{}, vm...), inj...)
 	}
@@ -347,6 +402,21 @@ func rewriteHTML(body []byte, prefix, baseDir, origin, uaMode string) []byte {
 		return []byte("url(" + string(sub[1]) + prefix + collapseDotDot(baseDir, string(sub[2]), string(sub[3])))
 	})
 
+	body = reNavLit.ReplaceAllFunc(body, func(m []byte) []byte {
+		sub := reNavLit.FindSubmatch(m)
+		if len(sub) < 4 {
+			return m
+		}
+		val := string(sub[3])
+		if !strings.HasPrefix(val, "/") || strings.HasPrefix(val, "//") {
+			return m
+		}
+		if strings.HasPrefix(val, prefix) || strings.HasPrefix(val, "/api/p/") || strings.HasPrefix(val, "/api/__nwg/") {
+			return m
+		}
+		return []byte(string(sub[1]) + string(sub[2]) + prefix + val + string(sub[4]))
+	})
+
 	// base 必须指向“文档所在目录”而不是上游根：
 	// 飞牛 /p、/login 这类根路径应用目录就是 "/"，两者等价；
 	// 但 /app/EasyTier-Web/ 这种子目录应用用 ./assets/index.js 相对引用，
@@ -361,11 +431,15 @@ func rewriteHTML(body []byte, prefix, baseDir, origin, uaMode string) []byte {
 	}
 	// 只用外部脚本：内联 <script> 的源码在某些页面（Unraid 这类把
 	// 头部内容当文本渲染的模板）会被当成正文显示出来，页面上就会冒出一大段代码。
-	// 现在页面里只有一个 src，脚本体由 /api/inject.js 单独下发。
+	// 现在页面里只有一个 src，脚本体由 /api/__nwg/inject.js 单独下发。
+	rcQS := ""
+	if spaShell(body) {
+		rcQS = "&rc=1"
+	}
 	inj := []byte(`<base href="` + baseHref + `">` +
-		`<script src="` + "/api/inject.js" + `?p=` + url.QueryEscape(prefix) + `&ua=` + uaMode +
-		`&m=` + url.QueryEscape(uiBase) + `&c=0` +
-		`&o=` + url.QueryEscape(origin) + `&d=` + url.QueryEscape(baseDir) + `&v=` + injectVer() + `&mini=1"></script>`)
+		`<script src="` + withBase("/api/__nwg/inject.js") + `?p=` + url.QueryEscape(prefix) + `&ua=` + uaMode +
+		`&m=` + url.QueryEscape(uiBase) + `&c=0` + rcQS +
+		`&o=` + url.QueryEscape(origin) + `&d=` + url.QueryEscape(baseDir) + `&v=` + injectVer() + `"></script>`)
 	// 先清洗上游正文里的前缀字面量，再插注入脚本：注入脚本自己的 src/base
 	// 里本来就带着前缀，顺序反了会把它们也抹成 "/"，整页资源全 404。
 	body = stripPrefixInBody(body, prefix)
@@ -544,6 +618,11 @@ func rebaseAbsPaths(body []byte, uiBase string) []byte {
 		}
 		val := string(sub[3])
 		// 协议相对 "//host/…" 与已带挂载前缀的，原样返回，别加第二次。
+		// 网关自己的前缀（/api/p/<seg>/、/api/__nwg/…）绝不能再套一层挂载前缀，
+		// 否则会变成 /api/p/A/api/p/B/… 的双前缀，ws 与文档一起 404。
+		if strings.HasPrefix(val, "api/p/") || strings.HasPrefix(val, "api/__nwg/") {
+			return m
+		}
 		if strings.HasPrefix(val, "/") || val == core || strings.HasPrefix(val, core+"/") {
 			return m
 		}
@@ -580,7 +659,7 @@ func injectPaneShim(body []byte, seg string) []byte {
 	if seg == "" || len(body) == 0 {
 		return body
 	}
-	inj := []byte(`<script src="` + withBase("/api/paneshim.js") + `?seg=` + url.QueryEscape(seg) + `"></script>`)
+	inj := []byte(`<script src="` + withBase("/api/__nwg/paneshim.js") + `?seg=` + url.QueryEscape(seg) + `"></script>`)
 	if vm := viewportMeta(body); vm != nil {
 		inj = append(append([]byte{}, vm...), inj...)
 	}
@@ -604,9 +683,9 @@ func injectRuntimeOnly(body []byte, prefix, mount, origin, baseDir, uaMode strin
 	if uaMode != uaDesktop && uaMode != uaMobile {
 		uaMode = uaNative
 	}
-	inj := []byte(`<script src="` + "/api/inject.js" + `?p=` + url.QueryEscape(prefix) +
+	inj := []byte(`<script src="` + withBase("/api/__nwg/inject.js") + `?p=` + url.QueryEscape(prefix) +
 		`&m=` + url.QueryEscape(mount) + `&c=1&ua=` + uaMode +
-		`&o=` + url.QueryEscape(origin) + `&d=` + url.QueryEscape(baseDir) + `&v=` + injectVer() + `&mini=1"></script>`)
+		`&o=` + url.QueryEscape(origin) + `&d=` + url.QueryEscape(baseDir) + `&v=` + injectVer() + `"></script>`)
 	if vm := viewportMeta(body); vm != nil {
 		inj = append(append([]byte{}, vm...), inj...)
 	}

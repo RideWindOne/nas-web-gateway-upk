@@ -67,7 +67,7 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
   await self.clients.claim();
   // 根路径模式：整个 origin 的根路径属于目标站点，SW 必须让路。
   try {
-    const r = await fetch('/api/root', { cache: 'no-store' });
+    const r = await fetch('/api/__nwg/root', { cache: 'no-store' });
     const d = await r.json();
     if (d && d.root) await self.registration.unregister();
   } catch (err) { /* 离线/接口不可用时保持原行为 */ }
@@ -95,12 +95,12 @@ const OWN = new Set(['/', '/index.html', '/sw.js', '/favicon.ico', '/boot.html',
 // 这些是"网关的服务端能力"，不是某个应用的特例；上游自己的 /api/v1/… 之类
 // 不在其中，会按归属正常转发。
 // 控制面：页面里的注入脚本和日志上报。无论页面归谁，都必须由网关自己回答。
-const GW_CONTROL = new Set(['/api/paneshim.js', '/api/inject.js', '/api/clientlog', '/api/root']);
+const GW_CONTROL = new Set(['/api/__nwg/paneshim.js', '/api/__nwg/inject.js', '/api/__nwg/clientlog', '/api/__nwg/root']);
 // 数据面：网关自己的后台接口。只有在"这个 client 还归网关"时才自己答；
 // 一旦 client 绑定了上游（应用直接长在根路径上的情况），同名路径属于上游——
-// Lucky 的 /api/info、/api/apps 之类跟网关撞名，以前在这里被一刀切走，
+// Lucky 的 /api/__nwg/info、/api/__nwg/apps 之类跟网关撞名，以前在这里被一刀切走，
 // 结果就是应用自己的接口永远拿不到数据（"获取App信息出错"）。
-const GW_DATA = new Set(['/api/apps', '/api/info', '/api/history', '/api/fav', '/api/health']);
+const GW_DATA = new Set(['/api/__nwg/apps', '/api/__nwg/info', '/api/__nwg/history', '/api/__nwg/fav', '/api/__nwg/health']);
 
 function segOf(text) {
   if (!text) return null;
@@ -135,8 +135,11 @@ self.addEventListener('fetch', (e) => {
   // 注入到上游页面里的"控制面"脚本/上报：必须由网关自己回答，
   // 否则会跟着上游一起 404。这是网关唯一的保留路径，不含任何应用名。
   if (GW_CONTROL.has(u.pathname)) return;
+  // 绿联拿到 onceToken 后要回调 /api/ugreen/auth 换 ugreen-proxy-token，
+  // 这条必须由网关自己回答；当成上游路径转发只会 404、面板拿不到身份。
+  if (u.pathname.indexOf('/api/ugreen/') === 0) return;
   // 根路径模式的导航页：它和某个上游共用同一个 origin，之前打开过应用的 client
-  // 还绑着上游。若不清掉这个归属，导航页自己发的 /api/apps、/api/history 会被
+  // 还绑着上游。若不清掉这个归属，导航页自己发的 /api/__nwg/apps、/api/__nwg/history 会被
   // 当成上游路径转发出去，界面一片空白、所有按钮都像"没反应"。
   if (u.pathname === '/__ui' || u.pathname === '/__ui/') {
     const cid = e.clientId || '';
@@ -166,7 +169,7 @@ async function handle(req, u, e) {
   const cid = e.clientId || '';
   // 回网关首页：带 __nwg_home=1 的导航表示"退出上游"。
   // 只跳 /index.html 是不够的——这个 client 还绑着上游，首页自己去请求的
-  // /api/apps、/api/history 会被按归属转发给上游，导航页根本起不来。
+  // /api/__nwg/apps、/api/__nwg/history 会被按归属转发给上游，导航页根本起不来。
   // 所以先在 SW 里把这个 client 的归属清掉，再按网关自己的首页放行。
   if (u.searchParams.get('__nwg_home') === '1') {
     if (cid) { MAP.delete(cid); await dbDel(cid); }
@@ -237,7 +240,7 @@ async function handle(req, u, e) {
     if (APP.has(cid)) return fetch(req);
     if (OWN.has(u.pathname)) return fetch(req);
     // 网关数据接口：此刻这个 client 还没有上游归属，才由网关自己回答。
-    // 放在所有权判定之后、LAST 兜底之前——否则导航页的 /api/apps 会被
+    // 放在所有权判定之后、LAST 兜底之前——否则导航页的 /api/__nwg/apps 会被
     // "最近一次代理的上游"顶包，卡片列表直接空掉。
     if (GW_DATA.has(u.pathname)) return fetch(req);
   }

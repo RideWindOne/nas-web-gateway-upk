@@ -242,8 +242,13 @@ func (s *Store) AppsHandler() http.HandlerFunc {
 			if in.Color == "" {
 				in.Color = "#5b8def"
 			}
-			if in.UA != "desktop" {
-				in.UA = "mobile"
+			// 三态，只有这三个值合法；非法/缺省一律回到原生。
+			// 以前写成 if in.UA != "desktop" { in.UA = "mobile" }，
+			// 结果「原生」被存成「手机」，下次打开就按手机 UA 走。
+			switch in.UA {
+			case "desktop", "mobile", "native":
+			default:
+				in.UA = "native"
 			}
 			if in.Mode != "inline" && in.Mode != "top" {
 				in.Mode = ""

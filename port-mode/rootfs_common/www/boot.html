@@ -14,17 +14,16 @@
 </style>
 </head>
 <body>
-<div class="box"><div class="dot"></div><div>正在接管该站点…</div></div>
+<div class="box"><div class="dot"></div><div>正在打开该站点…</div></div>
 <script>
-// 引导页。为什么需要它：
-// 被代理的站点（飞牛 fnOS 这类 SPA）会用 location.pathname 做前端路由。如果它的
-// 第一帧就停在 /api/p/<seg>/ 这种带前缀的地址上，路由一条都匹配不上，页面会直接
-// 渲染自己的 404。而“把带前缀地址换成干净地址”这件事只有在 Service Worker 已经
-// 控制当前标签时才成立——第一帧恰恰不满足这个条件，于是死循环。
+// 引导页：只做地址归一，然后把整页送到带前缀的地址 /api/p/<seg>/<path>。
 //
-// 所以第一帧先落在本应用自己的引导页（同源、由后端直接发，永远 200），在这里等
-// SW 接管、把上游 seg 绑定好，再整页跳到干净的 "/"。这样被代理的站点从第一帧起
-// 看到的就是干净路径，前端路由正常；资源请求则由 SW 前缀转回上游。
+// 为什么不再“等 Service Worker 接管后跳干净路径 /”：
+// 有些被代理的应用（ttyd 终端）在脚本加载时按 location.pathname 一次性拼定
+// WebSocket 地址（[协议, location.host, location.pathname, "ws"].join("")）。
+// 第一帧一旦被换到干净的 "/"，它算出的 ws 就是 /ws（丢掉上游前缀），
+// 之后地址再变也不会重算，连接永远 1006 重连。
+// 所以第一帧就直接落在前缀地址上，页面看到的路径与实际请求路径始终一致。
 (function () {
   var seg = '';
   var path = '/';
@@ -68,50 +67,18 @@
       path = t.pathname + t.search + t.hash;
     } catch (e) { /* 解析失败就按原 seg 走 */ }
   }
+
   // 网关前缀（飞牛 /app/<name>/）：按当前地址推出来
   var BASE = location.pathname.replace(/\/boot\.html$/, '');
-  var P = seg ? BASE + '/api/p/' + seg + '/' : '';
+  if (!seg) { location.replace(BASE + '/'); return; }
 
-  function gotoPrefix() {
-    // SW 不可用时的退路：退回带前缀的旧行为（传统后台仍然能用，SPA 会退化）
-    location.replace(P || (BASE + '/'));
-  }
-
-  if (!seg) { gotoPrefix(); return; }
-  if (!('serviceWorker' in navigator)) { gotoPrefix(); return; }
-
-  function enter() {
-    try {
-      var c = navigator.serviceWorker.controller;
-      if (c) c.postMessage({ __nwg: 'bind', prefix: P });
-    } catch (e) { /* 忽略 */ }
-    // 把 seg 直接带在 URL 上：SW 解析到 ?__nwg=<seg> 就会转发，
-    // 不依赖"先 postMessage 再导航"的先后顺序。
-    // path 也必须带上：飞牛桌面点“相册”打开的是 /p，只跳 "/" 就变成桌面自己了。
-    // __nwg 必须插在 # 之前：hash 路由应用（ws-scrcpy 的 #!action=stream&udid=…）
-    // 直接把查询串拼在末尾会拼进 fragment 里，SW 收不到 seg，页面还会丢路由。
-    var q = '';
-    var h = '';
-    var pth = path;
-    var hi = path.indexOf('#');
-    if (hi >= 0) { h = path.slice(hi); pth = path.slice(0, hi); }
-    try {
-      var pu = new URL(pth, location.origin);
-      q = pu.search;
-      pth = pu.pathname;
-      if (!pth) pth = '/';
-    } catch (e) { /* 保持原样 */ }
-    location.replace(pth + q + (q ? '&' : '?') + '__nwg=' + encodeURIComponent(seg) + h);
-  }
-
-  navigator.serviceWorker.ready.then(function () {
-    if (navigator.serviceWorker.controller) { enter(); return; }
-    // 还没接管：等 controllerchange；同时留一个超时退路，避免卡死
-    navigator.serviceWorker.addEventListener('controllerchange', enter);
-    setTimeout(function () {
-      if (!navigator.serviceWorker.controller) gotoPrefix();
-    }, 2500);
-  }).catch(function () { gotoPrefix(); });
+  // path 必须带上：飞牛桌面点“相册”打开的是 /p，只跳 "/" 就变成桌面自己了。
+  var pth = String(path || '/');
+  var hi = pth.indexOf('#');
+  var hash = '';
+  if (hi >= 0) { hash = pth.slice(hi); pth = pth.slice(0, hi); }
+  pth = pth.replace(/^\/+/, '');
+  location.replace(BASE + '/api/p/' + seg + '/' + pth + hash);
 })();
 </script>
 </body>

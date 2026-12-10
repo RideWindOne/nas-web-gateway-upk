@@ -109,6 +109,12 @@ func main() {
 	sock := flag.String("sock", "", "also listen on this unix socket (fnOS gateway app.sock)")
 	flag.Parse()
 
+	// 绿联 docker 型 upk：容器启动时补 baseAccessInfo.portInfo（open fixer），
+	// 让桌面内嵌窗口知道该连哪个端口。默认关闭，由 compose 用 NWG_UGOS_FIX=1 打开。
+	if fixEnabled() {
+		applyUGOSFix(*port)
+	}
+
 	uiBase = strings.TrimSuffix(*base, "/")
 	if uiBase != "" && !strings.HasPrefix(uiBase, "/") {
 		uiBase = "/" + uiBase
@@ -236,6 +242,16 @@ func main() {
 	// 根路径模式下上游自己也有 /login、/setup（飞牛、绿联都这样），这些一律
 	// 让给上游：否则客户端登录会被网关的初始化页截胡。网关自己的登录页退到
 	// /__ui/login、/__ui/setup，只有 /__ui 需要登录时才用得到。
+	// 绿联（UGOS）应用：面板每次请求都会带上它自己的 ugreen-proxy-token，
+	// 说明面板已经验证过用户，直接当 SSO 放行；绕开面板直连 21010 的请求
+	// 没有这个 token，照样 302 到 /login 要密码。登录页仍留在原来的 /login、
+	// /setup，和 fpk、端口版保持一致（/api/__nwg/... 下的同名路由作为兼容别名保留）。
+	if os.Getenv("UGAPP_INSTALL_DIR") != "" {
+		if os.Getenv("NWG_TRUST_COOKIE") == "" {
+			os.Setenv("NWG_TRUST_COOKIE", "ugreen-proxy-token")
+		}
+	}
+
 	authBaseFn = func() string {
 		if rootMode.Get() != "" {
 			return "/__ui"
@@ -258,35 +274,71 @@ func main() {
 	mux.HandleFunc("/__ui/login", authSvc.LoginHandler)
 	mux.HandleFunc("/__ui/setup", authSvc.SetupHandler)
 	mux.HandleFunc("/__ui/logout", authSvc.LogoutHandler)
+	// 绿联面板打开应用时带 onceToken，页面随后请求 /api/ugreen/auth?token=…，
+	// 期望应用把 token 换成 ugreen-proxy-token cookie（面板的身份凭证）。
+	// 以前这条落到网关的兜底 404，面板拿不到身份，页面就白屏/弹登录。
+	mux.HandleFunc("/api/ugreen/auth", func(w http.ResponseWriter, r *http.Request) {
+		tok := r.URL.Query().Get("token")
+		if tok == "" {
+			tok = r.URL.Query().Get("onceToken")
+		}
+		if tok != "" {
+			name := os.Getenv("NWG_TRUST_COOKIE")
+			if name == "" {
+				name = "ugreen-proxy-token"
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name: name, Value: tok, Path: "/", HttpOnly: true,
+				SameSite: http.SameSiteLaxMode, Secure: isHTTPS(r),
+			})
+			http.Header(w.Header()).Add("Set-Cookie", fmt.Sprintf(
+				"%s=%s; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=None; Partitioned", name, tok))
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		fmt.Fprint(w, `{"ok":true}`)
+	})
 
-	// 网关把 proxy_path(/api) 之下的请求转发到这里；/api/history 等精确路由
+	// 网关把 proxy_path(/api) 之下的请求转发到这里；/api/__nwg/history 等精确路由
 	// 优先于 /api/p/ 前缀，两者不冲突。
 	// /__p/ 保留给本机直连调试（不经过网关时用）。
 	// UGOS UPK 形态下只有 /api 前缀的请求会被网关转发到后端，/__nwg_escape 这种
 	// 裸路径会落到网关静态目录 → 404 ERR_HTTP_RESPONSE_CODE_FAILURE。
-	// 所以逃逸页同时挂在 /api/__nwg_escape（前端优先用这条）。
+	// 所以逃逸页同时挂在 /api/__nwg/escape（前端优先用这条）。
+	// 逃逸页两跳：step=1 清 SW/缓存后跳 step=2，step=2 再跳导航页。
+	// 以前这里只输出 step=1 的页面，带 step=2 也会被原样返回 step=1 ——
+	// 于是 t= 一直变、页面永远停在"正在返回导航…"（根路径模式下回不去 /__ui 就是它）。
 	escH := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		home := uiBase + "/?__nwg_home=1"
+		if rootMode.Get() != "" {
+			home = uiBase + "/__ui"
+		}
+		if r.URL.Query().Get("step") == "2" {
+			fmt.Fprintf(w, escapeHTML2, strconv.Quote(uiBase), strconv.Quote(home))
+			return
+		}
 		fmt.Fprintf(w, escapeHTML, strconv.Quote(uiBase))
 	}
-	mux.HandleFunc("/api/__nwg_escape", escH)
+	mux.HandleFunc("/api/__nwg/escape", escH)
 	mux.HandleFunc(uiBase+"/__nwg_escape", escH)
 	// /api/p/ 是按 base64 目标任意转发的入口，未登录的人也能用它当开放代理，
 	// 所以和导航页 API 一样必须过鉴权；/__p/ 只留给本机调试（不对外暴露）。
 	mux.HandleFunc("/api/p/", uiAuth(proxy.ServeHTTP))
 	mux.HandleFunc("/__p/", proxy.ServeHTTP)
 	// v2 不再提供 relay（旧版用于本机直连调试），前端未使用。
-	mux.HandleFunc("/api/root", uiAuth(rootMode.Handler()))
-	mux.HandleFunc("/api/history", uiAuth(store.HistoryHandler()))
-	mux.HandleFunc("/api/fav", uiAuth(store.FavHandler()))
-	mux.HandleFunc("/api/apps", uiAuth(store.AppsHandler()))
-	mux.HandleFunc("/api/info", infoHandler(*auth))
-	mux.HandleFunc("/api/health", healthHandler)
+	mux.HandleFunc("/api/__nwg/root", uiAuth(rootMode.Handler()))
+	mux.HandleFunc("/api/__nwg/history", uiAuth(store.HistoryHandler()))
+	mux.HandleFunc("/api/__nwg/fav", uiAuth(store.FavHandler()))
+	mux.HandleFunc("/api/__nwg/apps", uiAuth(store.AppsHandler()))
+	mux.HandleFunc("/api/__nwg/info", infoHandler(*auth))
+	// 页面侧的诊断回传：只落日志，不做任何其他用途（排障期临时接口）。
+	mux.HandleFunc("/api/__nwg/err", jsErrHandler)
+	mux.HandleFunc("/api/__nwg/health", healthHandler)
 	// 被代理页面的注入脚本走外部 URL：页面里只有一个 <script src>，
 	// 不会有内联源码被页面模板当成正文渲染出来。
-	mux.HandleFunc("/api/inject.js", injectHandler)
-	mux.HandleFunc("/api/paneshim.js", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/__nwg/inject.js", injectHandler)
+	mux.HandleFunc("/api/__nwg/paneshim.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write([]byte(paneShimJS()))
@@ -295,7 +347,7 @@ func main() {
 	// 日志里就能看到，避免只能靠“白屏”猜。
 	// WS 探测：只用来判断"当前部署链路是否转发 WebSocket 升级"。
 	// 客户端连上就说明升级成功（随后服务端立即关闭），失败则浏览器直接 close。
-	mux.HandleFunc("/api/wsprobe", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/__nwg/wsprobe", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(strings.ToLower(r.Header.Get("Upgrade")), "websocket") {
 			w.WriteHeader(http.StatusBadRequest)
 			w.Write([]byte("no upgrade"))
@@ -318,7 +370,7 @@ func main() {
 		time.Sleep(300 * time.Millisecond)
 		conn.Close()
 	})
-	mux.HandleFunc("/api/clientlog", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/__nwg/clientlog", func(w http.ResponseWriter, r *http.Request) {
 		// GET 也收：页面侧 XHR 可能被 CSP/钩子拦掉，用 <img> 打点最稳，这条是排查用的旁路。
 		if r.Method == http.MethodGet {
 			log.Printf("[nwg] client(get): q=%s p=%s ua=%q", r.URL.RawQuery, r.URL.Query().Get("p"), r.Header.Get("User-Agent"))
@@ -352,7 +404,7 @@ func main() {
 		// 或 Referer 指向 /api/p/<seg>/）绝不能被根目标截胡。否则 SW 没认领到
 		// 归属时的裸路径（上游登录 302 后的干净地址、ttyd 的 ws 裸地址）会被喂给
 		// 根目标，表现就是"打开 A 应用却弹回根站点的登录页"。
-		if rt := rootMode.Get(); rt != "" && r.URL.Path != "/api/root" && !isStaticFile(*wwwDir, r.URL.Path) && !ownedByPrefix(r) {
+		if rt := rootMode.Get(); rt != "" && r.URL.Path != "/api/__nwg/root" && !isStaticFile(*wwwDir, r.URL.Path) && !ownedByPrefix(r) {
 			serveRootPlain(w, r, rt)
 			return
 		}
@@ -417,7 +469,7 @@ func main() {
 	}
 }
 
-// authOn 由 main 启动时按 -auth 赋值，供 /api/inject.js 直接下发鉴权开关（页面内探测不可靠）。
+// authOn 由 main 启动时按 -auth 赋值，供 /api/__nwg/inject.js 直接下发鉴权开关（页面内探测不可靠）。
 var authOn bool
 
 func injectHandler(w http.ResponseWriter, r *http.Request) {
@@ -429,13 +481,43 @@ func injectHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing p", http.StatusBadRequest)
 		return
 	}
+	// rc=1 由服务端改写 HTML 时按文档特征判定（见 spaShell），页面侧不再猜。
+	// cookie nwg_rc 留给单站点手动覆盖：0 关、1 开。
+	rc := r.URL.Query().Get("rc") == "1" || rcForcedeOn(o)
+	if ck, err := r.Cookie("nwg_rc"); err == nil {
+		if ck.Value == "0" {
+			rc = false
+		} else if ck.Value == "1" {
+			rc = true
+		}
+	}
 	w.Write([]byte(injectJS(p, o, r.URL.Query().Get("d"), r.URL.Query().Get("ua"),
-		r.URL.Query().Get("m"), r.URL.Query().Get("c") == "1", authOn)))
+		r.URL.Query().Get("m"), r.URL.Query().Get("c") == "1", authOn, rc)))
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Write([]byte(`{"ok":true}`))
+}
+
+// jsErrHandler 接页面侧抛上来的诊断信息，只写日志。
+// 手机 WebView 里没有开发者工具，出问题只能靠这一条回传判断是
+// "脚本没跑" / "跑一半崩了" / "画布不可用" 哪一种。
+func jsErrHandler(w http.ResponseWriter, r *http.Request) {
+	body := r.URL.Query().Get("m")
+	if r.Method == http.MethodPost {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 2048))
+		if len(b) > 0 {
+			body = string(b)
+		}
+	}
+	if body != "" {
+		if len(body) > 900 {
+			body = body[:900]
+		}
+		log.Printf("[nwg] js %s", body)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // lanIP 返回本机第一个私网 IPv4（跳过回环）。客户端拿它拼局域网地址：

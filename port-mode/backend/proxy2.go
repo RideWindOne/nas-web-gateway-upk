@@ -242,6 +242,9 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 				r.Header.Set("X-NWG-VPZ", strconv.FormatFloat(z, 'f', 4, 64))
 				r.Header.Set("X-NWG-VPW", strconv.Itoa(zoomWidthFor(r)))
 			}
+			// 先记下"浏览器到网关这一段是不是 https"，后面 r.URL 会被改成上游地址，
+			// 再想判断就晚了。cookie 的 Secure / Partitioned 只能按这个值决定。
+			secureConn := isSecureRequest(r)
 			rootMode := r.Header.Get("X-Nwg-Root-Mode") == "1"
 			r.Header.Del("X-Nwg-Root-Mode")
 			raw := strings.TrimPrefix(r.URL.Path, "/api/p/")
@@ -249,10 +252,24 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			if i := strings.Index(raw, "/"); i >= 0 {
 				seg, rest = raw[:i], raw[i+1:]
 			}
+			// 嵌套 /api/p/ 前缀以最内层为准（LuCI 的 TTYD iframe 被改写成
+			// /api/p/<7681>/，外层又套了页面自己的前缀，留外层会打到页面本身上 404）。
+			for strings.HasPrefix(rest, "api/p/") {
+				inner := strings.TrimPrefix(rest, "api/p/")
+				nxt, after := inner, ""
+				if i := strings.Index(inner, "/"); i >= 0 {
+					nxt, after = inner[:i], inner[i+1:]
+				}
+				if _, e2 := decodeOrigin(nxt); e2 != nil {
+					break
+				}
+				seg, rest = nxt, after
+			}
 			origin, err := decodeOrigin(seg)
 			if err != nil {
 				return
 			}
+			origin = fixLoopbackOrigin(r, origin)
 			u, err := url.Parse(origin)
 			if err != nil {
 				return
@@ -315,6 +332,7 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			ctx = context.WithValue(ctx, pureSegKey{}, seg)
 			ctx = context.WithValue(ctx, pureDeskKey{}, desk)
 			ctx = context.WithValue(ctx, purePassKey{}, pass)
+			ctx = context.WithValue(ctx, secureCtxKey{}, secureConn)
 			// 判定"这是不是一份文档"：SW 转发的请求由 X-NWG-Dest 明确告知
 			// （fetch() 会让浏览器把 Sec-Fetch-Dest 重写成 empty，不能直接用）；
 			// 非 SW 的前缀模式退回 Sec-Fetch-Dest / X-Requested-With。
@@ -379,12 +397,34 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 			if host != "" && len(resp.Header.Values("Set-Cookie")) > 0 {
 				p.jar.Set(cookieKey(host), resp.Header.Values("Set-Cookie"))
 			}
+			// 上游下发的 Set-Cookie 原样转给浏览器是不行的：绿联桌面把应用套在
+			// app-xxx.ugapp.link 的跨站 iframe 里，浏览器按第三方 cookie 规则丢弃它们
+			// （Unraid 提示"请启用 cookie"、Lucky 登录后又弹回登录页都是这个原因）。
+			// 统一改写成去 Domain、Path=/、SameSite=None; Secure，跨站时再加 Partitioned。
+			if scs := resp.Header.Values("Set-Cookie"); len(scs) > 0 {
+				tp := thirdPartyRequest(resp.Request)
+				sec := true
+				resp.Header.Del("Set-Cookie")
+				for _, sc := range scs {
+					if v := rewriteSetCookie(sc, tp && sec, sec); v != "" {
+						resp.Header.Add("Set-Cookie", v)
+					}
+				}
+			}
 			// 记住"这个浏览器最近在代理哪个上游"，给裸路径/WebSocket 兜底用。
 			// 注意：这里只当"最后手段"。谁抢到这个 cookie 并不重要，
 			// 裸路径请求优先按 Referer 里的 __nwg 认领归属（见 segFromReferer），
 			// 所以不能用"导航才写"这种判定——飞牛的实时 WS 正是靠这条 cookie。
 			if seg != "" && resp.Header.Get("Location") == "" {
-				resp.Header.Add("Set-Cookie", upCookie+"="+seg+"; Path=/; Max-Age=1800; SameSite=Lax")
+				// 存"已修正后的上游"：目标原本是回环（QWRT 的 ttyd）时，若把
+				// <127.0.0.1> 这条写进 cookie，后面所有 ws/裸路径兜底都会先拿到它，
+				// 再靠遍历多值 cookie 才找得回真上游；直接写修正后的地址更省事。
+				segOut := base64.RawURLEncoding.EncodeToString([]byte(origin))
+				if thirdPartyRequest(resp.Request) {
+					resp.Header.Add("Set-Cookie", upCookie+"="+segOut+"; Path=/; Max-Age=1800; Secure; SameSite=None; Partitioned")
+				} else {
+					resp.Header.Add("Set-Cookie", upCookie+"="+segOut+"; Path=/; Max-Age=1800; SameSite=Lax")
+				}
 			}
 			// 同源 3xx 不在这里跟：跟完页面的地址仍是 "/"，上游那些相对路径
 			// （绿联桌面 "./static/..."）就会按根解析而全部打错位置（白屏）。
@@ -665,22 +705,44 @@ func ownerOf(r *http.Request) string {
 
 // 只要本浏览器种过 nwg_up（前一次代理响应），就按原路径转给那台上游，
 // 而不是回我们自己的 404 或首页——否则表现出来就是"绿联桌面白屏"。
+
+// unwrapDesktopPath 去掉绿联桌面包装段（ugreen/v1/desktop/redirect/...）。
+// 包装段会留在被代理应用的 location.pathname 里，应用按 pathname 拼出来的
+// WS 地址就变成 .../redirect/ws，上游（ttyd 等）认不出这个路径，握手直接 404。
+func unwrapDesktopPath(p string) string {
+	p = strings.TrimPrefix(p, "/")
+	for strings.HasPrefix(p, redirectWrapper) {
+		p = strings.TrimPrefix(p, redirectWrapper)
+		p = strings.TrimPrefix(p, "/")
+	}
+	if p == "" {
+		return "/"
+	}
+	return "/" + p
+}
+
 func (p *PureProxy) ServeFallbackAny(w http.ResponseWriter, r *http.Request) bool {
 	owner := ownerOf(r)
 	if owner == "" {
 		return false
 	}
-	if r.URL.Path == "" || r.URL.Path == "/" {
+	rest := unwrapDesktopPath(r.URL.Path)
+	if rest == "/" {
 		return false // 首页归本应用，绝不转给上游
 	}
-	for _, pre := range []string{"/css/", "/js/", "/sw.js", "/boot.html", "/api/p/", "/favicon.ico"} {
-		if strings.HasPrefix(r.URL.Path, pre) {
+	for _, pre := range []string{"/css/", "/js/", "/sw.js", "/boot.html", "/favicon.ico"} {
+		if strings.HasPrefix(rest, pre) {
 			return false
 		}
 	}
 	r2 := r.Clone(r.Context())
-	orig := r2.URL.Path
-	r2.URL.Path = "/api/p/" + owner + orig
+	if strings.HasPrefix(rest, "/api/p/") {
+		// 路径里已经带了自己的代理前缀，只是前面多套了一层桌面包装段，
+		// 再补一次 /api/p/<owner> 就成了双层前缀，上游只会回 404。
+		r2.URL.Path = rest
+	} else {
+		r2.URL.Path = "/api/p/" + owner + rest
+	}
 	p.rp.ServeHTTP(w, r2)
 	return true
 }
@@ -697,20 +759,21 @@ func (p *PureProxy) ServeFallback(w http.ResponseWriter, r *http.Request) bool {
 	// 被代理的 SPA（ws-scrcpy-web 等）在洁净路径下用 location.pathname 拼
 	// ws://gateway/?action=xxx；而飞牛桌面/网关自身也会在 "/" 附近开 WS，
 	// 一律放行会被误送回上游，表现为桌面应用全部 404。这里只放行带 action 的。
-	if (r.URL.Path == "" || r.URL.Path == "/") && r.URL.Query().Get("action") == "" {
+	rest := unwrapDesktopPath(r.URL.Path)
+	if rest == "/" && r.URL.Query().Get("action") == "" {
 		return false // 归本应用/桌面自己处理
 	}
-	for _, pre := range []string{"/css/", "/js/", "/sw.js", "/boot.html", "/api/p/", "/favicon.ico"} {
-		if strings.HasPrefix(r.URL.Path, pre) {
+	for _, pre := range []string{"/css/", "/js/", "/sw.js", "/boot.html", "/favicon.ico"} {
+		if strings.HasPrefix(rest, pre) {
 			return false
 		}
 	}
 	r2 := r.Clone(r.Context())
-	orig := r2.URL.Path
-	if orig == "" {
-		orig = "/"
+	if strings.HasPrefix(rest, "/api/p/") {
+		r2.URL.Path = rest
+	} else {
+		r2.URL.Path = "/api/p/" + owner + rest
 	}
-	r2.URL.Path = "/api/p/" + owner + orig
 	p.rp.ServeHTTP(w, r2)
 	return true
 }

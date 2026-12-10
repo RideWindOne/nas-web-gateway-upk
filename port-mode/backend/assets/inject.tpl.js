@@ -4,11 +4,56 @@
 //   2) INSTALLERS  —— 出口表，一个出口一行安装器
 // 加新出口 = 表里加一行；改地址规则 = 只改 resolve()。
 (function(){try{
-var P="__NWG_PREFIX__",O="__NWG_ORIGIN__",UAMODE="__NWG_UA_MODE__",B="__NWG_BASE__",M="__NWG_MOUNT__",CLEAN=__NWG_CLEAN__,AUTH=__NWG_AUTH__;
+
+var VER="__NWG_VER__";
+var P="__NWG_PREFIX__",O="__NWG_ORIGIN__",UAMODE="__NWG_UA_MODE__",B="__NWG_BASE__",M="__NWG_MOUNT__",CLEAN=__NWG_CLEAN__,AUTH=__NWG_AUTH__,RC=__NWG_RC__;
+
+// ---------- 0.1 路由补偿（按上游白名单开启，见 NWG_RC_HOSTS） ----------
+// 上游 SPA（飞牛 fnOS 这类 Vite 应用）用 location.pathname 算路由，看到的是
+// /api/p/<seg>/ 前缀路径，解析不出页面就弹自己的“没有装入页面”占位页。
+// 这里在不改服务端路由的前提下，把文档 URL 换回干净路径：地址栏与 pathname
+// 都不再带前缀，SPA 算出正确路由；页面内部所有出口仍走 resolve() 补前缀，
+// 所以请求不会漏到网关根上。
+// 只在“前缀模式（inner/整页）”生效；docker 与 tab 方式本来就正常，不碰。
+if(RC&&P){
+try{
+var _rcPath=location.pathname||"";
+if(_rcPath.indexOf(P)===0){
+var _rcClean=_rcPath.slice(P.length)||"/";
+if(_rcClean.charAt(0)!=="/")_rcClean="/"+_rcClean;
+if(_rcClean==="/index.html"||_rcClean==="/index.htm")_rcClean="/";
+history.replaceState(history.state,"",_rcClean+location.search+location.hash);
+}
+}catch(e){}
+}
+
+// ---------- 0. 诊断回传 ----------
+// 手机 WebView 没有开发者工具：白屏到底是"脚本没跑"，还是"跑一半崩了"，
+// 还是"画布画不出来"，只能靠这几条回传给服务端日志看。
+try{
+var _bz=function(d){try{var s=JSON.stringify(d);s=s.length>880?s.slice(0,880):s;
+if(navigator.sendBeacon){try{var r=navigator.sendBeacon((M||"")+"/api/__nwg/err",s);if(r)return;}catch(e){}}
+var _i=new Image();_i.src=(M||"")+"/api/__nwg/err?m="+encodeURIComponent(s);}catch(e){}};
+window.addEventListener("error",function(e){try{
+_bz({k:"err",m:String(e.message||"").slice(0,150),s:String(e.filename||"").slice(0,110),l:e.lineno,c:e.colno,
+st:String((e.error&&e.error.stack)||"").slice(0,240)});}catch(x){}},true);
+window.addEventListener("unhandledrejection",function(e){try{
+_bz({k:"rej",m:String((e.reason&&(e.reason.message||e.reason))||"").slice(0,170),
+st:String((e.reason&&e.reason.stack)||"").slice(0,240)});}catch(x){}});
+try{var _cv=document.createElement("canvas");var _gl=_cv.getContext("webgl2")||_cv.getContext("webgl")||_cv.getContext("experimental-webgl");
+var _cv2=document.createElement("canvas");var _c2=_cv2.getContext("2d");
+_bz({k:"boot",v:VER,p:String(location.pathname).slice(0,90),iw:window.innerWidth,ih:window.innerHeight,
+gl:_gl?1:0,c2:_c2?1:0,dpr:window.devicePixelRatio||0,tp:(window.top===window.self)?1:0,
+ua:String(navigator.userAgent).slice(0,110)});}catch(e){}
+}catch(e){}
 // SELF = 本应用内的"页面地址前缀"。
 // 前缀模式：/app/naswebgateway/api/p/<seg>（页面地址本身就带代理前缀）
 // 干净模式（SW 接管）：/app/naswebgateway（页面地址是上游真实路径，前缀只用来兜 scope）
 var SELF=CLEAN?M:P;
+// PB = 显式代理前缀（含挂载前缀的 /api/p/<seg>）。页面地址与请求都优先用它：
+// 干净模式（SW 接管）下 SELF 只有挂载前缀，一旦新窗口/新标签没被 SW 接管，
+// 只带挂载前缀的地址会落到 nginx 自己的路由上 → 飞牛/Unraid 的兜底 404。
+var PB=P||SELF||"";
 var DUA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 var MUA="Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
@@ -51,19 +96,18 @@ if(u.charAt(0)==="#"||u.indexOf("data:")===0||u.indexOf("blob:")===0||u.indexOf(
 //     是网关自己，不换算就会自己代理自己 → 一路打回网关 → 白窗。
 if(/^https?:\/\//i.test(u)){
 try{var x=new URL(u);
-if(location.origin&&x.origin===location.origin){if(x.pathname.indexOf(SELF)===0)return u;return SELF+x.pathname+x.search+x.hash;}
+if(location.origin&&x.origin===location.origin){if(x.pathname.indexOf("/api/p/")===0)return u;if(SELF&&x.pathname.indexOf(SELF)===0)return u;if(P&&x.pathname.indexOf(P)===0)return u;if(M&&(x.pathname===M||x.pathname.indexOf(M+"/")===0))return u;return PB+x.pathname+x.search+x.hash;}
 // 上游页面常用 location.hostname 拼应用地址：主机名变成网关自己，端口却是
 // 目标应用的端口（思源 :6806、Lucky :16601）。照原样打开就打到网关这台机器的
 // 那个端口上 —— 要么连不上，要么连到另一台设备的同名服务。这里把主机名换回
 // 当前上游的主机，端口保持目标自己的。
 var gwPort=location.port||(location.protocol==="https:"?"443":"80");
-if(_bhost&&x.hostname===location.hostname&&x.port&&x.port!==gwPort){return segFor(x.protocol+"//"+_bhost+":"+x.port)+x.pathname+x.search+x.hash;}
+// unrelay 把 *.ugapp.link:<端口> 换成本机同端口，但本机 127.0.0.1:<别人的端口> 是
+// 连不通的（QWRT 的 ttyd :7681 就是这样被打成 /api/p/<127.0.0.1:7681>/）。所以下面
+// 把"回环 + 非网关端口"也按同一规则换回当前上游主机，端口保持目标自己的。
+if(_bhost&&(x.hostname===location.hostname||x.hostname==="127.0.0.1"||x.hostname==="localhost")&&x.port&&x.port!==gwPort){return segFor(x.protocol+"//"+_bhost+":"+x.port)+x.pathname+x.search+x.hash;}
 if(_base&&x.host===_base.host){u=x.pathname+x.search+x.hash;}
 else if(_bhost&&x.hostname===_bhost){return segFor(x.protocol+"//"+x.host)+x.pathname+x.search+x.hash;}
-// 上游页面经常用 127.0.0.1/localhost 拼自己家的服务（QWRT 的 ttyd :7681、
-// 部分后台的管理端口）。在代理里这种地址会打到 NAS 本机，日志就是
-// "dial tcp 127.0.0.1:7681: connection refused"。回环地址一律换回上游主机，端口保留。
-if(/^(127\.0\.0\.1|localhost|::1|\[::1\])$/i.test(x.hostname)&&_bhost&&!/^(127\.|localhost|::1|\[::1\])/i.test(_bhost)){return segFor(x.protocol+"//"+_bhost+(x.port?":"+x.port:""))+x.pathname+x.search+x.hash;}
 else if(isLan(x.hostname)){return segFor(x.protocol+"//"+x.host)+x.pathname+x.search+x.hash;}
 else return u;
 }catch(e){return u;}
@@ -76,13 +120,21 @@ if(r.pathname.indexOf("/api/p/")===0)return r.pathname+r.search+r.hash;
 return SELF+r.pathname+r.search+r.hash;}catch(e){return u;}
 }
 if(u.charAt(0)!=="/"||u.charAt(1)==="/")return u;
+if(u.indexOf("/api/__nwg/")===0)return u;                                        // 网关自身接口，永远不套上游前缀
+if(u.indexOf("/api/p/")===0)return u;                                         // 任何已带代理前缀的地址，绝不套第二层
+if(M&&(u===M||u.indexOf(M+"/")===0))return u;                                  // 已经是网关自己的带前缀地址，绝不能再套一层
 if(u===SELF||u.indexOf(SELF+"/")===0)return u;
-return SELF+u;}
+if(P&&(u===P||u.indexOf(P+"/")===0))return u;
+return PB+u;}
 
 // 导航目标：返回 null 表示"不归我们管，走浏览器默认行为"
 function rel(u){try{var a=new URL(u,location.href);if(a.pathname.indexOf("/api/")===0)return null;
 if(a.origin!==location.origin&&a.origin!==O){if(!((_bhost&&a.hostname===_bhost)||isLan(a.hostname)))return null;return resolve(a.href);}
-return a.pathname+a.search+a.hash;}catch(e){return null;}}
+var r=a.pathname+a.search+a.hash;
+if(r.indexOf("/api/p/")===0)return r;
+if(P&&r.indexOf(P)===0)return r;
+if(M&&(r===M||r.indexOf(M+"/")===0))return r;   // 干净路径（只带挂载前缀）保持原样，绝不再加一层 PB
+return PB+r;}catch(e){return null;}}
 function tell(u){try{if(window.parent&&window.parent!==window){window.parent.postMessage({__nwg:"open",url:u,o:O,p:SELF},location.origin);return true;}}catch(e){}return false;}
 try{window.__nwgFix=resolve;}catch(e){}
 
@@ -109,15 +161,26 @@ W.prototype=O2.prototype;
 ["CONNECTING","OPEN","CLOSING","CLOSED"].forEach(function(k){if(O2[k]!==undefined)W[k]=O2[k];});
 window[n]=W;}
 
+function isLoop(h){return h==="127.0.0.1"||h==="localhost"||h==="::1"||h==="[::1]";}
+function wsPref(){if(P&&P.indexOf("/api/p/")===0)return P;try{var b=btoa(O).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");return (M||"")+"/api/p/"+b;}catch(e){return P||"";}}
 function wsUrl(u){
+try{_bz({k:"wsU",u:String(u).slice(0,120)});}catch(e){}
 var a=u;if(u.indexOf("ws")!==0)a=(location.protocol==="https:"?"wss://":"ws://")+location.host+(u.charAt(0)==="/"?u:"/"+u);
 var x=new URL(a,location.href);
-// 已经是 /api/p/<seg>/… 的绝对代理地址（跨目标 WebSocket）就别再补本页前缀，
-// 否则会拼成 /api/p/A/api/p/B/ws（ttyd 终端连不上就是这么来的）。
-if(x.pathname.indexOf("/api/p/")!==0){if(x.pathname.indexOf(P)!==0)x.pathname=P+(x.pathname.charAt(0)==="/"?x.pathname:"/"+x.pathname);}
+// 上游页面（尤其 iframe 里靠 location.hostname 拼地址的终端）会把 ws 目标写成回环地址，
+// 浏览器直连回环必失败且不经过网关；把它换回当前页面 host，路径仍是 /api/p/<seg>/ws。
+if(isLoop(x.hostname)){x.host=location.host;if(location.protocol==="https:"&&x.protocol==="ws:")x.protocol="wss:";else if(location.protocol!=="https:"&&x.protocol==="wss:")x.protocol="ws:";}
+if(x.pathname.indexOf("/api/p/")!==0){var SP=wsPref();if(x.pathname.indexOf(SP)!==0)x.pathname=SP+(x.pathname.charAt(0)==="/"?x.pathname:"/"+x.pathname);}
 return x.toString();}
 
-function hookWebSocket(){ctor("WebSocket",wsUrl);}
+function hookWebSocket(){ctor("WebSocket",function(u){var r=wsUrl(u);try{_bz({k:"wsR",r:String(r).slice(0,150)});}catch(e){}return r;});}
+
+// 页面内脚本报错一律回传，否则只会表现为"点了没反应"。
+function hookErrors(){
+try{window.addEventListener("error",function(e){try{_bz({k:"err",m:String(e.message).slice(0,140),f:String(e.filename||"").slice(-70),l:e.lineno,c:e.colno});}catch(x){}});}catch(e){}
+try{window.addEventListener("unhandledrejection",function(e){try{_bz({k:"rej",m:String((e.reason&&e.reason.message)||e.reason).slice(0,140)});}catch(x){}});}catch(e){}
+try{window.addEventListener("hashchange",function(){try{_bz({k:"hash",h:String(location.hash).slice(0,100)});}catch(x){}});}catch(e){}
+}
 function hookEventSource(){ctor("EventSource",function(u){var x=new URL(resolve(u),location.href);
 if(x.pathname.indexOf(P)!==0)x.pathname=P+(x.pathname.charAt(0)==="/"?x.pathname:"/"+x.pathname);
 return x.pathname+x.search;});}
@@ -144,13 +207,88 @@ else if(!(navigator.serviceWorker&&navigator.serviceWorker.controller))u=resolve
 // window.open：绿联应用中心要靠 opener 握手，能原生开就原生开
 function hookOpen(){
 var _open=window.open;
-window.open=function(u){try{if(typeof u==="string"&&u&&u!=="about:blank"){
+// 空弹窗：Unraid 这类老后台的写法是 window.open("") 先拿一个空白窗，再往它身上写
+// location 或 document。原生放行后，后续赋值完全不受控，地址会退化成站点根路径
+// （/webterminal/ttyd/），落到 nginx 自己的路由上 → 飞牛/Unraid 的兜底 404。
+// 这里返回一个壳对象：location 的赋值被接住，换算成带前缀的地址后再真正打开。
+function blankWin(n,f){
+var st={w:null};
+var ensure=function(){if(!st.w){try{st.w=_open.call(window,"about:blank",n,f);}catch(e){}}return st.w;};
+var go=function(v){try{
+var abs=String(v||"");
+if(abs.charAt(0)==="/"&&abs.charAt(1)!=="/")abs=O+abs;else if(!/^[a-z]+:/i.test(abs))abs=O+"/"+abs;
+var t=resolve(abs)||abs;
+try{_bz({k:"openB",u:abs.slice(0,150),t:String(t).slice(0,150)});}catch(e){}
+if(st.w){try{st.w.location.href=t;return;}catch(x){}}
+st.w=_open.call(window,t,n,f);
+}catch(e){}};
+var loc={assign:go,replace:go,toString:function(){return st.w?String(st.w.location):"about:blank";}};
+try{Object.defineProperty(loc,"href",{get:function(){return st.w?String(st.w.location):"about:blank";},set:function(v){go(v);},configurable:true});}catch(e){}
+var api={focus:function(){try{var w=ensure();w&&w.focus();}catch(e){}},blur:function(){try{var w=ensure();w&&w.blur();}catch(e){}},
+close:function(){try{st.w&&st.w.close();}catch(e){}},postMessage:function(){try{var w=ensure();w&&w.postMessage.apply(w,arguments);}catch(e){}},opener:window};
+try{Object.defineProperty(api,"closed",{get:function(){return st.w?st.w.closed:false;},configurable:true});}catch(e){}
+try{Object.defineProperty(api,"document",{get:function(){var w=ensure();return w?w.document:document;},configurable:true});}catch(e){}
+try{Object.defineProperty(api,"location",{get:function(){return st.w?st.w.location:loc;},set:function(v){go(v);},configurable:true});}catch(e){}
+return api;
+}
+window.open=function(u){try{if(typeof u==="string"&&(!u||u==="about:blank")){try{_bz({k:"openBlank"});}catch(e){}return blankWin(arguments[1],arguments[2]);}
+if(typeof u==="string"&&u&&u!=="about:blank"){
 var abs=u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/")abs=O+u;else if(!/^[a-z]+:/i.test(u))abs=O+"/"+u;
 var f=resolve(abs);
+try{_bz({k:"open",u:String(u).slice(0,150),f:String(f).slice(0,150),ip:(window.parent!==window)?1:0,M:M,P:P});}catch(e){}
 if(f!==abs){
 try{if(window.parent&&window.parent!==window){window.parent.postMessage({__nwg:"open",url:f,abs:abs,o:O,p:SELF},location.origin);return window;}}catch(e){}
 location.href=f;return window;}
-var r=rel(u);if(r!==null){if(tell(r))return window;location.href=r;return window;}}}catch(e){}return _open.apply(window,arguments);};}
+var r=rel(u);try{_bz({k:"openR",u:String(u).slice(0,150),r:String(r).slice(0,150)});}catch(e){}
+if(r!==null){if(tell(r))return window;location.href=r;return window;}}}catch(e){}try{_bz({k:"openN",u:String(u).slice(0,150)});}catch(e){}return _open.apply(window,arguments);};}
+
+// location.assign / location.replace：很多老后台（Unraid 的“文件列表”就是这种）
+// 不写链接，直接调 location.replace('/Main/Browse?dir=/mnt')。Location 的 href
+// setter 是 [LegacyUnforgeable] 拦不住，但原型上的 assign/replace 可以接。
+// 不接就会以站点根解析 → 丢掉挂载前缀和代理前缀 → 落到 nginx 的兜底 404。
+function hookLocation(){
+try{_bz({k:"locEnter",hasL:window.Location?1:0,
+pa:(window.Location?typeof Location.prototype.assign:"-"),pr:(window.Location?typeof Location.prototype.replace:"-"),
+own:(function(){try{return Object.getOwnPropertyNames(Location.prototype).slice(0,8).join("|");}catch(e){return "-"}})()});}catch(e){}
+function mk(o,m){return function(u){try{
+if(typeof u==="string"&&u.length){var nw=resolve(u);
+if(nw!==u){_bz({k:"loc_"+m,u:u.slice(0,120),n:String(nw).slice(0,120)});return o.call(this,nw);}}
+}catch(e){}return o.apply(this,arguments);};}
+var done=0;
+try{
+if(window.Location&&Location.prototype){
+["assign","replace"].forEach(function(m){
+var o=Location.prototype[m];
+if(!o){try{_bz({k:"locNoProto",m:m});}catch(e){}return;}
+try{Location.prototype[m]=mk(o,m);done++;}
+catch(e){try{_bz({k:"locProtoFail",m:m,e2:String(e).slice(0,60)});}catch(x){}}
+});
+}
+}catch(e){}
+try{
+["assign","replace"].forEach(function(m){
+var o=window.location[m];if(!o)return;
+try{Object.defineProperty(window.location,m,{value:mk(o,m).bind(window.location),configurable:true,writable:true});done++;}
+catch(e){try{_bz({k:"locInstFail",m:m,e2:String(e).slice(0,60)});}catch(x){}}
+});
+}catch(e){}
+try{_bz({k:"locHook",done:done});}catch(e){}
+}
+
+// 兜底：页面把跳转写在自己的函数里（Unraid 的 BrowseButton 就是内联
+// location.replace('/Main/Browse?dir=/mnt')）。Location 若改不动，就直接接管
+// 这个函数：读出它写死的路径，换算成带前缀的地址再跳。
+function hookNavFunctions(){
+try{
+var f=window.BrowseButton;
+if(typeof f!=="function"||!/location\.(replace|assign)\s*\(/.test(String(f)))return;
+window.BrowseButton=function(){try{
+var m=String(f).match(/location\.(?:replace|assign)\s*\(\s*['"]([^'"]+)['"]/);
+if(m){var t=resolve(m[1]);_bz({k:"navFn",u:m[1],t:String(t).slice(0,120)});location.href=t;return;}
+}catch(e){}return f.apply(this,arguments);};
+_bz({k:"navFnHook",ok:1});
+}catch(e){}}
+try{if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",hookNavFunctions);}else{hookNavFunctions();}}catch(e){}
 
 // 链接点击：一个 handler 处理所有 target（原来三个 handler 合并）
 function hookLinks(){
@@ -161,8 +299,15 @@ if(!n||n.tagName!=="A")return;
 var h=n.getAttribute("href");if(!h||h.charAt(0)==="#"||/^(javascript|mailto|tel):/i.test(h))return;
 var t=n.getAttribute("target");
 var r=rel(h);if(r===null)return;
+// href 本来就在网关前缀下（不需要改写）时，交回浏览器默认行为：
+// 自己 preventDefault 再 window.open 会被弹窗拦截器挡掉，表现为“点了没反应”。
+try{if(new URL(h,location.href).href===new URL(r,location.href).href)return;}catch(e){}
 ev.preventDefault();ev.stopPropagation();
-if(t==="_blank"||t==="_new"){if(!tell(r))location.href=r;return;}
+if(t==="_blank"||t==="_new"){
+// 必须是同步调用，才有用户手势；父窗口不认 __nwg:open 消息，不能只靠 tell()。
+var w=null;try{w=window.open(r,"_blank");}catch(e){}
+if(!w){try{tell(r);}catch(e){}}
+return;}
 location.href=r;},true);}catch(e){}}
 
 // 属性型出口：反射 URL 属性（script/img/video/audio/source/link/anchor）走 setter 才拦得住
@@ -185,7 +330,13 @@ Document.prototype.writeln=function(){var as=[];for(var i=0;i<arguments.length;i
 function hookAttrScan(){
 function one(e,t){var v=e&&e.getAttribute&&e.getAttribute(t);if(!v)return;if(v.indexOf(P)===0)return;
 if(/^(http|https):\/\//i.test(v)||v.charAt(0)==="."||(v.charAt(0)==="/"&&v.charAt(1)!=="/")){var nv=resolve(v);if(nv!==v){try{e.setAttribute(t,nv);}catch(x){}}}}
-try{var mo=new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var m=ms[i];if(m.type!=="attributes")continue;var t=m.attributeName;if(t!=="src"&&t!=="href")continue;one(m.target,t);}});mo.observe(document.documentElement,{subtree:true,attributes:true,attributeFilter:["src","href"]});}catch(e){}
+try{var mo=new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var m=ms[i];
+if(m.type==="attributes"){var t=m.attributeName;if(t!=="src"&&t!=="href")continue;one(m.target,t);continue;}
+if(m.type!=="childList")continue;
+for(var j=0;j<m.addedNodes.length;j++){var n=m.addedNodes[j];if(!n||n.nodeType!==1)continue;
+one(n,"src");one(n,"href");
+try{var sl=n.querySelectorAll("[src],[href]");for(var q=0;q<sl.length;q++)one(sl[q],sl[q].getAttribute("src")?"src":"href");}catch(e){}}}});
+mo.observe(document.documentElement,{subtree:true,attributes:true,attributeFilter:["src","href"],childList:true});}catch(e){}
 try{var all=document.querySelectorAll("[src],[href]");for(var k=0;k<all.length;k++)one(all[k],all[k].getAttribute("src")?"src":"href");}catch(e){}}
 
 // ---------- 顶层页面的浮动工具条 ----------
@@ -196,11 +347,15 @@ try{var all=document.querySelectorAll("[src],[href]");for(var k=0;k<all.length;k
 // 整条放在 shadow root 里，与上游 CSS 完全隔离。
 function hookTopBar(){
 try{
-if(window.top!==window)return;                                    // 只在顶层页面出现
+if(window.top!==window){                                          // 顶层页面之外的两种情形分开处理
+if(!M)return;                                                    // 独立/根路径部署：仍旧只在顶层画
+try{if(window.parent&&window.parent.__nwgBarHost)return;}catch(e){}  // 外层已是网关页，避免套娃重复
+}
 var B2=document.body;
 if(!B2){try{document.addEventListener("DOMContentLoaded",function(){hookTopBar();});}catch(e){}return;}
 if(document.getElementById("__nwgbar"))return;
 var host=document.createElement("div");host.id="__nwgbar";
+try{window.__nwgBarHost=1;}catch(e){}
 host.style.cssText="position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647";
 var sr;try{sr=host.attachShadow({mode:"open"});}catch(e){return;}
 
@@ -355,7 +510,14 @@ try{ev.preventDefault();ev.stopPropagation();}catch(e){}return;
 }
 bump();fn(ev);});}catch(e){}}
 // 回网关首页必须显式告诉 SW"退出上游"，否则这个 client 还绑着上游。
-function gw(){return (M||"")+"/?__nwg_home=1";}
+// 前缀不靠参数猜：直接看注入脚本自己的地址，/app/naswebgateway/api/__nwg/inject.js
+// 里 "/api/__nwg/" 之前那段就是本应用在网关上的前缀。M 万一丢了（SW 转发吞查询串、
+// 老脚本缓存）时仍能算对，不会退化成根路径 → 飞牛自己的 404。
+// 兜底：脚本地址可能是"代理前缀 + 网关接口"叠起来的
+// （/app/naswebgateway/api/p/<seg>/api/__nwg/inject.js），这时截到 /api/p/ 之前才是本应用前缀。
+var MB="";try{var _s=(document.currentScript&&document.currentScript.src)||"";if(_s){var _u=new URL(_s);var _i=_u.pathname.indexOf("/api/__nwg/");if(_i>0){MB=_u.pathname.slice(0,_i);var _p=MB.indexOf("/api/p/");if(_p>=0)MB=MB.slice(0,_p);}}}catch(e){}
+function PX(){var m=(typeof M==="string"&&M!=="/")?M:"";return m||MB||"";}
+function gw(){return PX()+"/?__nwg_home=1";}
 function dropUpSW(){
 try{
 if(!navigator.serviceWorker||!navigator.serviceWorker.getRegistrations)return Promise.resolve();
@@ -372,7 +534,7 @@ var homeBusy=false;
 // 逃逸页：由网关自己发（不受上游 SW / 归属影响），它会注销所有 SW、清缓存和本地库，
 // 再跳回 "/"。这是最可靠的一条“回导航”路径——比直接跳 "/?__nwg_home=1" 强，
 // 因为那条可能被上游自己的 SW 或残留的 client 归属吃掉。
-function esc(){return ((M||"").replace(/\/+$/,""))+"/api/__nwg_escape";}
+function esc(){return PX().replace(/\/+$/,"")+"/api/__nwg/escape";}
 function goHome(){
 if(homeBusy)return;homeBusy=true;
 setTimeout(function(){homeBusy=false;},1500);   // 万一没跳成功，别把后续点击一直锁死
@@ -668,7 +830,7 @@ var cx=Math.round(ev.clientX),cy=Math.round(ev.clientY);
 var hit="",raw="";
 try{var h=document.elementFromPoint(cx,cy);hit=h?(h.id||h.tagName):"-";}catch(e){}
 try{var h2=window.__nwgRawEFP?window.__nwgRawEFP(cx,cy):null;raw=h2?(h2.id||h2.tagName):"-";}catch(e){}
-var u="/api/clientlog?p=coord&z="+z+"&mod="+(vpMode==="0"?"zoom":"vp")+"&cw="+document.documentElement.clientWidth+
+var u=(M||"")+"/api/__nwg/clientlog?p=coord&z="+z+"&mod="+(vpMode==="0"?"zoom":"vp")+"&cw="+document.documentElement.clientWidth+
 "&sc="+vpScale()+"&cx="+cx+"&cy="+cy+"&ox="+Math.round(ev.offsetX||0)+"&oy="+Math.round(ev.offsetY||0)+
 "&hit="+encodeURIComponent(hit)+"&raw="+encodeURIComponent(raw)+"&rl="+(typeof RLN!=="undefined"?RLN:0);
 (new Image()).src=u;
@@ -788,10 +950,10 @@ try{window.addEventListener("resize",function(){if(vmOn){cx=Math.min(cx,innerWid
 on("cfgbtn",function(){cfg.classList.toggle("on");cfgOpen=cfg.classList.contains("on");});
 
 // ---------------- 退出登录 ----------------
-// 网关开了 -auth 才有这一项：/api/info 的 auth 字段是公开的，未登录也能读。
+// 网关开了 -auth 才有这一项：/api/__nwg/info 的 auth 字段是公开的，未登录也能读。
 // 上游页面本身没有"退出"入口，用户又常常一直待在顶层应用里，所以放进工具条。
-// 鉴权开关由服务端在 /api/inject.js 里直接下发（AUTH=1/0）。
-// 不能在页面里 fetch/XHR 去问 /api/info：上游应用会改写这两个对象，
+// 鉴权开关由服务端在 /api/__nwg/inject.js 里直接下发（AUTH=1/0）。
+// 不能在页面里 fetch/XHR 去问 /api/__nwg/info：上游应用会改写这两个对象，
 // 绿联/飞牛的 fetch 与 XMLHttpRequest(异步) 都会被重写成上游地址（实测拿到 Lucky 404 页），
 // 解析失败就永远不显示按钮。服务端下发则没有任何网络与竞态问题。
 try{
@@ -912,10 +1074,11 @@ try{(document.documentElement||B2).appendChild(host);}catch(e){}
 var INSTALLERS=[
 ["topbar",hookTopBar],
 ["fetch",hookFetch],["xhr",hookXHR],["beacon",hookBeacon],
-["websocket",hookWebSocket],["eventsource",hookEventSource],
+["websocket",hookWebSocket],["eventsource",hookEventSource],["errors",hookErrors],
 ["worker",hookWorker],["sharedworker",hookSharedWorker],["importscripts",hookImportScripts],
-["form",hookForm],["history",hookHistory],["open",hookOpen],["links",hookLinks],
+["form",hookForm],["history",hookHistory],["loc",hookLocation],["navfn",hookNavFunctions],["open",hookOpen],["links",hookLinks],
 ["attrs",hookAttrs],["docwrite",hookDocWrite],["attrscan",hookAttrScan]
 ];
 for(var ii=0;ii<INSTALLERS.length;ii++){try{INSTALLERS[ii][1]();}catch(e){}}
+
 }catch(e){}})();

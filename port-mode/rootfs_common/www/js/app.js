@@ -24,7 +24,7 @@
       });
     }).catch(function () {});
     }
-    fetch('/api/root').then(function (r) { return r.json(); }).then(function (d) {
+    fetch('/api/__nwg/root').then(function (r) { return r.json(); }).then(function (d) {
       if (d && d.root) {
         navigator.serviceWorker.getRegistration().then(function (reg) { if (reg) reg.unregister(); });
         return;
@@ -95,7 +95,7 @@
   var layout = localStorage.getItem('nwg.layout') === 'split' ? 'split' : 'single';
   var drawerMode = 'history';
   var appsCache = [];
-  // 后端 /api/info 会报本机的私网 IPv4。从绿联桌面里打开时，浏览器看到的主机是
+  // 后端 /api/__nwg/info 会报本机的私网 IPv4。从绿联桌面里打开时，浏览器看到的主机是
   // 127.0.0.1，用它去拼应用地址就会指回“打开页面的这台机器”；换台电脑/手机就错。
   var gatewayLanIP = '';
   var editing = null;   // 当前编辑的应用（null 表示新建）
@@ -230,16 +230,6 @@
     var u;
     try { u = new URL(s); } catch (e1) { return s; }
 
-    // 1.5) 上游页面用回环地址拼自己家的服务（QWRT 的 ttyd :7681 就是这种）：
-    //      直接代理会打到 NAS 本机 → connection refused。换回发起方主机，端口保留。
-    if (/^(127\.0\.0\.1|localhost|::1)$/i.test(u.hostname) && ctx && ctx.srcOrigin) {
-      var bo;
-      try { bo = new URL(ctx.srcOrigin); } catch (e3) { bo = null; }
-      if (bo && !/^(127\.0\.0\.1|localhost|::1)$/i.test(bo.hostname)) {
-        return bo.protocol + '//' + bo.hostname + (u.port ? ':' + u.port : '') + u.pathname + u.search + u.hash;
-      }
-    }
-
     // 2) 绿联远程中继域名（app-xxx.ugapp.link:端口）→ 本机可达地址
     if (/\.ugapp\.link$/i.test(u.hostname) && u.port && u.port !== '443') {
       var h = location.hostname;
@@ -328,7 +318,7 @@
       .catch(function () { return []; });
   }
 
-  api('/api/info').then(function (d) {
+  api('/api/__nwg/info').then(function (d) {
     if (d && d.lanip) gatewayLanIP = d.lanip;
     // 网关开了鉴权才显示"退出登录"，否则这一项没有意义
     if (d && d.auth) {
@@ -347,7 +337,7 @@
     if (!url || url.indexOf('boot.html') >= 0) return;
     var t = (title || '').trim();
     if (PLACEHOLDER_TITLES[t] || t.indexOf('正在接管') === 0) t = hostOf(url);
-    api('/api/history', {
+    api('/api/__nwg/history', {
       method: 'POST',
       body: JSON.stringify({ url: url, title: t })
     });
@@ -1154,7 +1144,7 @@
   function renderRecent() {
     recentEl.innerHTML = '';
     if (recentHidden) return;
-    api('/api/history').then(function (list) {
+    api('/api/__nwg/history').then(function (list) {
       if (Array.isArray(list)) {
         // 老数据里可能已经存进了“加载中”这类占位标题，显示时一并滤掉
         list = list.filter(function (it) {
@@ -1185,7 +1175,7 @@
         del.textContent = '×';
         del.addEventListener('click', function (e) {
           e.stopPropagation();
-          api('/api/history?url=' + encodeURIComponent(item.url), { method: 'DELETE' })
+          api('/api/__nwg/history?url=' + encodeURIComponent(item.url), { method: 'DELETE' })
             .then(function () { renderRecent(); });
         });
         chip.appendChild(del);
@@ -1209,12 +1199,12 @@
     var i = 0;
     (function next() {
       if (i >= seed.length) { done(); return; }
-      api('/api/apps', { method: 'POST', body: JSON.stringify(seed[i++]) }).then(next, next);
+      api('/api/__nwg/apps', { method: 'POST', body: JSON.stringify(seed[i++]) }).then(next, next);
     })();
   }
 
   function loadApps() {
-    api('/api/apps').then(function (list) {
+    api('/api/__nwg/apps').then(function (list) {
       appsCache = Array.isArray(list) ? list : [];
       if (!appsCache.length && !localStorage.getItem('nwg-seeded')) {
         localStorage.setItem('nwg-seeded', '1');
@@ -1366,7 +1356,7 @@
       appAddr.focus();
       return;
     }
-    api('/api/apps', { method: 'POST', body: JSON.stringify(item) }).then(function () {
+    api('/api/__nwg/apps', { method: 'POST', body: JSON.stringify(item) }).then(function () {
       closeSheet();
       loadApps();
     });
@@ -1374,7 +1364,7 @@
 
   sheetDel.addEventListener('click', function () {
     if (!editing) return;
-    api('/api/apps?id=' + encodeURIComponent(editing.id), { method: 'DELETE' }).then(function () {
+    api('/api/__nwg/apps?id=' + encodeURIComponent(editing.id), { method: 'DELETE' }).then(function () {
       closeSheet();
       loadApps();
     });
@@ -1606,7 +1596,7 @@
       if (lab) lab.textContent = v ? v.replace(/^https?:\/\//, '') : '未设置';
     }
     function loadRoot() {
-      fetch('/api/root').then(function (r) { return r.json(); }).then(function (d) {
+      fetch('/api/__nwg/root').then(function (r) { return r.json(); }).then(function (d) {
         var v = d && typeof d.root === 'string' ? d.root : '';
         rt.value = v;
         showLabel(v);
@@ -1618,7 +1608,7 @@
     }
     function closeDlg() { dlg.classList.add('hidden'); }
     function saveRoot() {
-      fetch('/api/root', {
+      fetch('/api/__nwg/root', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ root: rt.value.trim() })
@@ -1768,7 +1758,7 @@
 
   function renderDrawer() {
     drawerList.innerHTML = '<li class="empty-tip">载入中…</li>';
-    var path = drawerMode === 'fav' ? '/api/fav' : '/api/history';
+    var path = drawerMode === 'fav' ? '/api/__nwg/fav' : '/api/__nwg/history';
     api(path).then(function (list) {
       if (!Array.isArray(list) || list.length === 0) {
         drawerList.innerHTML = '<li class="empty-tip">' +
@@ -1802,12 +1792,12 @@
           del.title = '删除';
           del.addEventListener('click', function (ev) {
             ev.stopPropagation();
-            api('/api/fav?url=' + encodeURIComponent(item.url), { method: 'DELETE' })
+            api('/api/__nwg/fav?url=' + encodeURIComponent(item.url), { method: 'DELETE' })
               .then(renderDrawer);
           });
           li.appendChild(del);
         } else {
-          // 历史同样支持单条删除（后端 DELETE /api/history?url=）
+          // 历史同样支持单条删除（后端 DELETE /api/__nwg/history?url=）
           var hdel = document.createElement('button');
           hdel.className = 'li-del';
           hdel.type = 'button';
@@ -1815,7 +1805,7 @@
           hdel.title = '删除这条记录';
           hdel.addEventListener('click', function (ev) {
             ev.stopPropagation();
-            api('/api/history?url=' + encodeURIComponent(item.url), { method: 'DELETE' })
+            api('/api/__nwg/history?url=' + encodeURIComponent(item.url), { method: 'DELETE' })
               .then(function () { renderDrawer(); renderRecent(); });
           });
           li.appendChild(hdel);
@@ -1836,14 +1826,14 @@
 
   clearBtn.addEventListener('click', function () {
     if (drawerMode === 'fav') {
-      api('/api/fav').then(function (list) {
+      api('/api/__nwg/fav').then(function (list) {
         (list || []).forEach(function (it) {
-          api('/api/fav?url=' + encodeURIComponent(it.url), { method: 'DELETE' });
+          api('/api/__nwg/fav?url=' + encodeURIComponent(it.url), { method: 'DELETE' });
         });
         setTimeout(renderDrawer, 250);
       });
     } else {
-      api('/api/history', { method: 'DELETE' }).then(renderDrawer);
+      api('/api/__nwg/history', { method: 'DELETE' }).then(renderDrawer);
     }
   });
 
@@ -1867,7 +1857,7 @@
     var defName = (activePane && activePane.dataset.name) || hostOf(url) || url;
     var name = window.prompt('应用名称', defName);
     if (name === null) return;
-    api('/api/apps', {
+    api('/api/__nwg/apps', {
       method: 'POST',
       body: JSON.stringify({
         id: '',
@@ -1885,7 +1875,7 @@
   function addFavorite(url, presetName) {
     var name = window.prompt('收藏名称', presetName || hostOf(url) || url);
     if (name === null) return;
-    api('/api/fav', {
+    api('/api/__nwg/fav', {
       method: 'POST',
       body: JSON.stringify({ name: name || hostOf(url), url: url })
     });
