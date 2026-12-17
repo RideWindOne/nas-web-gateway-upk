@@ -31,11 +31,6 @@ type RootMode struct {
 	file string
 	root string
 	ui   bool
-	// ug 是「绿联模式」：外网从直连入口进来时，先用面板凭证换一次 token，
-	// 302 到绿联应用域（app-<port>-<nas>.ug*.link）。那条通道由绿联中转，
-	// 不受运营商对自建 HTTP 入口的限速；客户端拿到 ugreen-proxy-token 之后
-	// 再回到根目标，后续全部走快通道。
-	ug bool
 }
 
 func NewRootMode(dir, initial string, ui bool) *RootMode {
@@ -43,13 +38,11 @@ func NewRootMode(dir, initial string, ui bool) *RootMode {
 	if b, err := os.ReadFile(m.file); err == nil && len(b) > 0 {
 		var st struct {
 			Root string `json:"root"`
-			UG   bool   `json:"ug"`
 		}
 		if json.Unmarshal(b, &st) == nil {
 			if strings.TrimSpace(st.Root) != "" {
 				m.root = strings.TrimSpace(st.Root)
 			}
-			m.ug = st.UG
 		}
 	}
 	return m
@@ -62,13 +55,6 @@ func (m *RootMode) Get() string {
 }
 
 func (m *RootMode) UI() bool { return m.ui }
-
-// UG 报告是否开启了绿联模式。
-func (m *RootMode) UG() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ug
-}
 
 // NormalizeRoot 把用户输入规整成 origin：补协议、去尾斜杠、校验能解析出 host。
 func NormalizeRoot(s string) (string, error) {
@@ -93,7 +79,7 @@ func (m *RootMode) Set(s string) (string, error) {
 	}
 	m.mu.Lock()
 	m.root = v
-	b, _ := json.Marshal(map[string]any{"root": v, "ug": m.ug})
+	b, _ := json.Marshal(map[string]any{"root": v})
 	_ = os.WriteFile(m.file+".tmp", b, 0o644)
 	_ = os.Rename(m.file+".tmp", m.file)
 	m.mu.Unlock()
@@ -101,15 +87,6 @@ func (m *RootMode) Set(s string) (string, error) {
 }
 
 // Handler 是导航页用的读写接口：GET 返回当前目标，POST {"root":"..."} 设置，空串表示清掉（退出根路径模式）。
-// SetUG 单独落盘绿联模式开关（不动 root 目标）。
-func (m *RootMode) SetUG(v bool) {
-	m.mu.Lock()
-	m.ug = v
-	b, _ := json.Marshal(map[string]any{"root": m.root, "ug": v})
-	_ = os.WriteFile(m.file+".tmp", b, 0o644)
-	_ = os.Rename(m.file+".tmp", m.file)
-	m.mu.Unlock()
-}
 
 func (m *RootMode) Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -117,11 +94,10 @@ func (m *RootMode) Handler() http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		switch r.Method {
 		case http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{"root": m.Get(), "ui": m.ui, "ug": m.UG()})
+			_ = json.NewEncoder(w).Encode(map[string]any{"root": m.Get(), "ui": m.ui})
 		case http.MethodPost:
 			var in struct {
 				Root string `json:"root"`
-				UG   *bool  `json:"ug"`
 			}
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
 				http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
@@ -132,10 +108,7 @@ func (m *RootMode) Handler() http.HandlerFunc {
 				http.Error(w, `{"error":"bad url"}`, http.StatusBadRequest)
 				return
 			}
-			if in.UG != nil {
-				m.SetUG(*in.UG)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"root": v, "ui": m.ui, "ug": m.UG()})
+			_ = json.NewEncoder(w).Encode(map[string]any{"root": v, "ui": m.ui})
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}

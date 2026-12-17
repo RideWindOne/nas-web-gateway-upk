@@ -221,8 +221,9 @@ func (a *authStore) dropSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// 绿联桌面/网关代理会给每个应用域下发 ugreen-proxy-token，命中它就说明这次
-// 访问已经过了面板自己的登录（跨站 iframe 里我们的 cookie 存不下来，靠它兜底）。
+// trustedByProxy：外部网关/面板可以在请求里带一个"已登录"的信任 cookie
+// （名字由 NWG_TRUST_COOKIE 指定），命中它就免登录——跨站 iframe 里我们的
+// cookie 存不下来时靠它兜底。默认不启用。
 func trustedByProxy(r *http.Request) bool {
 	name := os.Getenv("NWG_TRUST_COOKIE")
 	if name == "" {
@@ -260,15 +261,11 @@ func (a *authStore) authed(r *http.Request) bool {
 
 func (a *authStore) allowPath(p string) bool {
 	switch p {
-	case "/login", "/setup", "/logout", "/api/ugreen/auth", "/api/__nwg/health", "/api/__nwg/info", "/sw.js", "/boot.html", "/favicon.ico", "/__nwg_escape", "/api/__nwg/escape":
+	case "/login", "/setup", "/logout", "/api/__nwg/health", "/api/__nwg/info", "/sw.js", "/boot.html", "/favicon.ico", "/__nwg_escape", "/api/__nwg/escape":
 		return true
 	}
 	// 静态资源不拦：未登录时也要能取到样式/脚本，Service Worker 的更新请求
 	// 更不能被 302 到登录页（否则 SW 取到 HTML，接管直接失效）。
-	// /t/<key> 是绿联 token 跳板，进来时还没有会话；key 自身即口令。
-	if strings.HasPrefix(p, "/t/") || strings.HasPrefix(p, "/api/__nwg/t/") {
-		return true
-	}
 	for _, pre := range []string{"/css/", "/js/", "/assets/", "/img/"} {
 		if strings.HasPrefix(p, pre) {
 			return true
@@ -513,14 +510,9 @@ func (a *authStore) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authPath("/login"), http.StatusFound)
 }
 
-// isGatewayUI 判断这条请求是不是网关自己的界面/接口（而不是要转给上游的流量）。
-// 这类请求不接受面板 SSO，必须有网关自己的会话。
+// isGatewayUI 判断这条请求是不是网关自己的界面（而不是要转给上游的流量）。
+// 界面页要有网关自己的会话；/api/__nwg/* 这类数据接口仍接受面板 SSO，
+// 否则 UGOS 桌面里点开就是一个空导航页（apps 全 401）。
 func isGatewayUI(p string) bool {
-	if p == "/__ui" || strings.HasPrefix(p, "/__ui/") {
-		return true
-	}
-	if strings.HasPrefix(p, "/api/__nwg/") && !strings.HasPrefix(p, "/api/__nwg/t/") {
-		return true
-	}
-	return false
+	return p == "/__ui" || strings.HasPrefix(p, "/__ui/")
 }

@@ -125,6 +125,14 @@ func main() {
 	// 放行，所以数据只能落在 UGAPP_DATA_DIR 之内，不能自选 /volume1 其他目录。
 	installDir := os.Getenv("UGAPP_INSTALL_DIR")
 
+	// 跑在 UGOS 应用里时，桌面/面板会给请求带上 ugreen-proxy-token，
+	// 用它免掉网关自己的登录，否则 UGOS 桌面打开的导航页里
+	// /api/__nwg/apps 全是 401，卡片一片空白。仅设默认值，显式配置优先。
+	// 注意：这里只借面板身份，不换 token、不出凭证页。
+	if installDir != "" && os.Getenv("NWG_TRUST_COOKIE") == "" {
+		os.Setenv("NWG_TRUST_COOKIE", "ugreen-proxy-token")
+	}
+
 	if *dataDir == "" {
 		if env := os.Getenv("NWG_DATA"); env != "" {
 			*dataDir = env
@@ -239,18 +247,9 @@ func main() {
 		}
 	}
 
-	// 根路径模式下上游自己也有 /login、/setup（飞牛、绿联都这样），这些一律
+	// 根路径模式下上游自己也有 /login、/setup（飞牛等系统都这样），这些一律
 	// 让给上游：否则客户端登录会被网关的初始化页截胡。网关自己的登录页退到
 	// /__ui/login、/__ui/setup，只有 /__ui 需要登录时才用得到。
-	// 绿联（UGOS）应用：面板每次请求都会带上它自己的 ugreen-proxy-token，
-	// 说明面板已经验证过用户，直接当 SSO 放行；绕开面板直连 21010 的请求
-	// 没有这个 token，照样 302 到 /login 要密码。登录页仍留在原来的 /login、
-	// /setup，和 fpk、端口版保持一致（/api/__nwg/... 下的同名路由作为兼容别名保留）。
-	if os.Getenv("UGAPP_INSTALL_DIR") != "" {
-		if os.Getenv("NWG_TRUST_COOKIE") == "" {
-			os.Setenv("NWG_TRUST_COOKIE", "ugreen-proxy-token")
-		}
-	}
 
 	authBaseFn = func() string {
 		if rootMode.Get() != "" {
@@ -279,29 +278,6 @@ func main() {
 	mux.HandleFunc("/__ui/login", authSvc.LoginHandler)
 	mux.HandleFunc("/__ui/setup", authSvc.SetupHandler)
 	mux.HandleFunc("/__ui/logout", authSvc.LogoutHandler)
-	// 绿联面板打开应用时带 onceToken，页面随后请求 /api/ugreen/auth?token=…，
-	// 期望应用把 token 换成 ugreen-proxy-token cookie（面板的身份凭证）。
-	// 以前这条落到网关的兜底 404，面板拿不到身份，页面就白屏/弹登录。
-	mux.HandleFunc("/api/ugreen/auth", func(w http.ResponseWriter, r *http.Request) {
-		tok := r.URL.Query().Get("token")
-		if tok == "" {
-			tok = r.URL.Query().Get("onceToken")
-		}
-		if tok != "" {
-			name := os.Getenv("NWG_TRUST_COOKIE")
-			if name == "" {
-				name = "ugreen-proxy-token"
-			}
-			http.SetCookie(w, &http.Cookie{
-				Name: name, Value: tok, Path: "/", HttpOnly: true,
-				SameSite: http.SameSiteLaxMode, Secure: isHTTPS(r),
-			})
-			http.Header(w.Header()).Add("Set-Cookie", fmt.Sprintf(
-				"%s=%s; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=None; Partitioned", name, tok))
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		fmt.Fprint(w, `{"ok":true}`)
-	})
 
 	// 网关把 proxy_path(/api) 之下的请求转发到这里；/api/__nwg/history 等精确路由
 	// 优先于 /api/p/ 前缀，两者不冲突。
@@ -337,17 +313,6 @@ func main() {
 	mux.HandleFunc("/api/__nwg/fav", uiAuth(store.FavHandler()))
 	mux.HandleFunc("/api/__nwg/apps", uiAuth(store.AppsHandler()))
 	mux.HandleFunc("/api/__nwg/info", infoHandler(*auth))
-	// 绿联面板凭证 / token 跳板。
-	// /t/<key> 必须免登录：使用者打开它时还停在绿联登录墙外面，没有本应用的会话；
-	// key 本身就是口令（首启随机生成，落在 dataDir/ugtoken.key），所以不能外泄。
-	// 它只做一次 302，走的是直连端口那条慢链路，几十字节的响应，慢也不影响体验。
-	ugtok := NewUGToken(*dataDir, strconv.Itoa(*port), "")
-	mux.HandleFunc("/t/", ugtok.RedirectHandler)
-	mux.HandleFunc("/api/__nwg/t/", ugtok.RedirectHandler)
-	mux.HandleFunc("/__ui/ugcred", uiAuth(ugtok.CredHandler))
-	if uiBase != "" {
-		mux.HandleFunc(uiBase+"/__ui/ugcred", uiAuth(ugtok.CredHandler))
-	}
 	// 页面侧的诊断回传：只落日志，不做任何其他用途（排障期临时接口）。
 	mux.HandleFunc("/api/__nwg/err", jsErrHandler)
 	mux.HandleFunc("/api/__nwg/health", healthHandler)
@@ -400,27 +365,6 @@ func main() {
 
 	fs := http.FileServer(http.Dir(*wwwDir))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 跳板也认 /?__t=<key>：前置反代按路径过滤时，根路径通常是放行的。
-		if k := r.URL.Query().Get("__t"); k != "" {
-			ugtok.redirect(w, r, k)
-			return
-		}
-		// 绿联模式：外网从直连入口（受运营商限速的那条）进来时，先换一个 token
-		// 302 到绿联应用域，拿到 cookie 再回来走根目标。只对页面级导航生效，
-		// 避免把 /api/… 这类请求也跳走。
-		// 刚从绿联落地页回到 /：把 /t/?to= 记下的目标路径接上去
-		if r.Method == http.MethodGet && r.URL.Path == "/" && hasUGCookie(r) {
-			if to := TakeTo(r); to != "" {
-				http.Redirect(w, r, to, http.StatusFound)
-				return
-			}
-		}
-		if rootMode.UG() && !hasUGCookie(r) && r.Method == http.MethodGet &&
-			strings.Contains(r.Header.Get("Accept"), "text/html") && !isOwnPath(r.URL.Path) {
-			if ugtok.Jump(w, r) {
-				return
-			}
-		}
 		// 导航页入口：根路径模式开启后首页已经被目标占用，改目标地址只能走 /__ui。
 		if r.URL.Path == "/__ui" || r.URL.Path == "/__ui/" {
 			if rootMode.UI() {
@@ -678,19 +622,4 @@ func ownedByPrefix(r *http.Request) bool {
 		return true
 	}
 	return segFromReferer(r) != ""
-}
-
-// isOwnPath 标出网关自己的页面与接口：这些路径在绿联模式下也必须留在本机，
-// 否则连设置页、跳板、静态资源都会被 302 到绿联应用域去。
-func isOwnPath(p string) bool {
-	switch {
-	case p == "/sw.js", p == "/favicon.ico", p == "/__ui", p == "/login":
-		return true
-	}
-	for _, pre := range []string{"/__ui/", "/api/", "/t/", "/js/", "/css/", "/img/", "/assets/"} {
-		if strings.HasPrefix(p, pre) {
-			return true
-		}
-	}
-	return false
 }

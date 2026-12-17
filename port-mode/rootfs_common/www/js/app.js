@@ -1600,8 +1600,6 @@
         var v = d && typeof d.root === 'string' ? d.root : '';
         rt.value = v;
         showLabel(v);
-        var ug = document.getElementById('rootUG');
-        if (ug) ug.checked = !!(d && d.ug);
       }).catch(function () {});
     }
     function openDlg() {
@@ -1613,13 +1611,11 @@
       fetch('/api/__nwg/root', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ root: rt.value.trim(), ug: !!(document.getElementById('rootUG') || {}).checked })
+        body: JSON.stringify({ root: rt.value.trim() })
       }).then(function (r) { return r.json(); }).then(function (d) {
         var v = d && typeof d.root === 'string' ? d.root : rt.value.trim();
         rt.value = v;
         showLabel(v);
-        var ugEl = document.getElementById('rootUG');
-        if (ugEl && d && typeof d.ug === 'boolean') ugEl.checked = d.ug;
         if (sv) { sv.textContent = '已保存'; setTimeout(function () { sv.textContent = '保存'; }, 1200); }
         if (v) {
           // 开了根路径：把 SW 摘掉，保证 "/" 原样落到目标站点
@@ -1694,7 +1690,7 @@
     } else if (act === 'toggleProxy') {
       toggleProxyActive();
     } else if (act === 'ugcred') {
-      location.href = B('/__ui/ugcred');
+      // 已移除（绿联模式相关入口）
     } else if (act === 'logout') {
       location.href = B('/logout');
     } else if (act === 'rotate') {

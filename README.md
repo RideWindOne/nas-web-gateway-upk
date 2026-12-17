@@ -67,7 +67,7 @@ https://raw.githubusercontent.com/RideWindOne/kmodloader-upk/main/apps.json
 桌面图标直连应用端口，请求是干净的根路径（和 Docker 形态一致）。
 
 - `port-mode/project.yaml`：`app_id: com.ridewind.naswebgateway.port`，显示名「内网浏览器(端口模式)」
-- `port-mode/backend/`：当前版本的 Go 源码（含 `assets/inject.tpl.js` 等嵌入资源）
+- `port-mode/backend/`：当前版本的 Go 源码（含 `assets/inject.tpl.js` 等嵌入资源）；upk 这条线是「latest + 面板免登录」：`UGAPP_INSTALL_DIR` 存在时 `NWG_TRUST_COOKIE` 默认 `ugreen-proxy-token`，`isGatewayUI()` 只拦 `/__ui`，`/api/__nwg/*` 接受面板 SSO
 - `port-mode/rootfs_common/www/`：当前前端，自带两个默认应用（光猫 / 路由器）
 - 打包：`cd port-mode && UGCLI=/path/to/ugcli ./build.sh <build号>`
 
@@ -96,7 +96,7 @@ https://raw.githubusercontent.com/RideWindOne/kmodloader-upk/main/apps.json
 
 | 目录 | 对应产物 |
 |---|---|
-| `port-mode/` | 绿联 upk（含 SSO / 换 token），`com.ridewind.naswebgateway` |
+| `port-mode/` | 绿联 upk，`com.ridewind.naswebgateway`（latest 线 + 面板免登录两处补丁，不含换 token / 凭证页） |
 | `fnos/` | 飞牛 fpk，应用名 `lanbrowser` / `lanbrowserport` |
 | `backend/`、`rootfs_*` | 最早的 0174 版结构，仅作历史留档，不再出包 |
 
