@@ -206,6 +206,11 @@ const compatStubJS = `window.browserCompatible={ban:function(){},blockMobile:fun
 
 const upCookie = "nwg_up"
 
+// appCookie 记住"最近打开的文档属于哪个应用"。
+// nwg_up 会被任何子请求覆盖（一个页面几十条资源，谁最后返回就是谁），
+// 多应用来回切时它就指向最后活动的上游，裸路径回接会认错应用。
+const appCookie = "nwg_app"
+
 // schemeFix 记住「这个主机真正能用的协议」。上游只认 http 而地址写成 https 时，
 // GET 会靠下面的自动切换救回来，但 POST/PUT 不能重放请求体、没法重试，
 // 于是登录接口（POST /app/ticket）直接 502，表现就是“密码对了又弹回登录页”。
@@ -426,6 +431,15 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 					resp.Header.Add("Set-Cookie", upCookie+"="+segOut+"; Path=/; Max-Age=1800; SameSite=Lax")
 				}
 			}
+			// 文档级归属：只在"这一条响应本身就是页面"时写，子请求不覆盖。
+			if seg != "" && resp.Header.Get("Location") == "" && isDoc {
+				segApp := base64.RawURLEncoding.EncodeToString([]byte(origin))
+				if thirdPartyRequest(resp.Request) {
+					resp.Header.Add("Set-Cookie", appCookie+"="+segApp+"; Path=/; Max-Age=1800; Secure; SameSite=None; Partitioned")
+				} else {
+					resp.Header.Add("Set-Cookie", appCookie+"="+segApp+"; Path=/; Max-Age=1800; SameSite=Lax")
+				}
+			}
 			// 同源 3xx 不在这里跟：跟完页面的地址仍是 "/"，上游那些相对路径
 			// （绿联桌面 "./static/..."）就会按根解析而全部打错位置（白屏）。
 			// SW 干净模式：改成 200 + X-NWG-Redirect，由 SW 回一条"干净地址"的 302。
@@ -559,10 +573,15 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 				strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
 				body, rerr := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
-				// 读失败也必须把 body 还回去：否则 ReverseProxy 随后会去读一个
-				// 已经关闭的 body，日志里就是 read on closed response body → 502。
-				if rerr != nil {
+				// 读完一定要把 body 还回去，否则 ReverseProxy 随后会去读一个已经
+				// 关闭的 body（日志：read on closed response body），连接被 abort，
+				// 外层代理只能合成 500 —— Unraid 登录成功那条 302（Content-Type
+				// 是 text/html 但 body 长度为 0）就卡在这个空分支上：既不读失败、
+				// 也进不了 len(body)>0，body 永远停在已关闭状态。
+				if rerr != nil || len(body) == 0 || isRedirectCode(resp.StatusCode) {
 					resp.Body = io.NopCloser(bytes.NewReader(body))
+					resp.ContentLength = int64(len(body))
+					resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 				} else {
 					enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 					if enc == "gzip" {
@@ -573,7 +592,7 @@ func NewPureProxy(jar *CookieJar, insecure bool) *PureProxy {
 							_ = zr.Close()
 						}
 					}
-					if len(body) > 0 {
+					{
 						if rootMode {
 							// 单目标模式：路径本来就是对的，保持上游原样。
 						} else if pass {

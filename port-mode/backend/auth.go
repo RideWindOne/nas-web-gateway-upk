@@ -24,8 +24,12 @@ import (
 //   - 密码 PBKDF2-HMAC-SHA256 加盐存储，会话写入 auth.json，重启不掉登录。
 
 const (
-	authFile    = "auth.json"
-	sessCookie  = "nwg_sess"
+	authFile   = "auth.json"
+	sessCookie = "nwg_sess"
+	// offCookie 记录"用户主动退出了导航页"。绿联的 ugreen-proxy-token 一在就 SSO 放行，
+	// 光清自己的会话下一跳又被放进来；退绿联面板又不是用户要的，所以用一个本地标记
+	// 压住 SSO，登录成功后再清掉。
+	offCookie   = "nwg_off"
 	sessTTL     = 30 * 24 * time.Hour
 	pbkdf2Iter  = 12000
 	pbkdf2KeyLn = 32
@@ -224,6 +228,15 @@ func trustedByProxy(r *http.Request) bool {
 	if name == "" {
 		return false
 	}
+	// 主动退出过就别再拿面板身份兜底，否则点退出等于没点。
+	if c, err := r.Cookie(offCookie); err == nil && c.Value != "" {
+		return false
+	}
+	// 网关自己的界面不吃 SSO：导航页、凭证页、网关接口一律要密码。
+	// 否则从根模式 302 进应用域时顺手拿到了面板 cookie，设置页就被直接打开了。
+	if isGatewayUI(r.URL.Path) {
+		return false
+	}
 	_, err := r.Cookie(name)
 	return err == nil
 }
@@ -252,6 +265,10 @@ func (a *authStore) allowPath(p string) bool {
 	}
 	// 静态资源不拦：未登录时也要能取到样式/脚本，Service Worker 的更新请求
 	// 更不能被 302 到登录页（否则 SW 取到 HTML，接管直接失效）。
+	// /t/<key> 是绿联 token 跳板，进来时还没有会话；key 自身即口令。
+	if strings.HasPrefix(p, "/t/") || strings.HasPrefix(p, "/api/__nwg/t/") {
+		return true
+	}
 	for _, pre := range []string{"/css/", "/js/", "/assets/", "/img/"} {
 		if strings.HasPrefix(p, pre) {
 			return true
@@ -467,6 +484,7 @@ func (a *authStore) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		pw := r.FormValue("password")
 		if a.checkPassword(user, pw) {
 			debugf("login OK user=%q host=%q next=%q", user, r.Host, next)
+			http.SetCookie(w, &http.Cookie{Name: offCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
 			a.newSession(w, r)
 			http.Redirect(w, r, next, http.StatusFound)
 			return
@@ -490,5 +508,19 @@ func loginForm(user, next string) string {
 
 func (a *authStore) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 	a.dropSession(w, r)
+	// 只退导航页，不动绿联面板的身份 cookie：打一个本地标记压住 SSO 即可。
+	http.SetCookie(w, &http.Cookie{Name: offCookie, Value: "1", Path: "/", HttpOnly: true})
 	http.Redirect(w, r, authPath("/login"), http.StatusFound)
+}
+
+// isGatewayUI 判断这条请求是不是网关自己的界面/接口（而不是要转给上游的流量）。
+// 这类请求不接受面板 SSO，必须有网关自己的会话。
+func isGatewayUI(p string) bool {
+	if p == "/__ui" || strings.HasPrefix(p, "/__ui/") {
+		return true
+	}
+	if strings.HasPrefix(p, "/api/__nwg/") && !strings.HasPrefix(p, "/api/__nwg/t/") {
+		return true
+	}
+	return false
 }

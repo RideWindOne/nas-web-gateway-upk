@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>LANBrowser</title>
-<link rel="stylesheet" href="/css/style.css?v=0233">
+<link rel="stylesheet" href="/css/style.css?v=0234">
 </head>
 <body>
 
@@ -159,6 +159,13 @@
         <path d="M2.4 6.4h11.2M6.2 6.4v6.4"/>
       </svg>
       <span>根路径目标</span>
+    </button>
+    <button type="button" data-act="ugcred" id="menuUGCred">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="5.4" cy="10.6" r="2.6"/>
+        <path d="M7.2 8.8 13 3M11 5l1.8 1.8M9.2 6.8 11 8.6"/>
+      </svg>
+      <span>绿联凭证</span>
     </button>
     <button type="button" data-act="vmouse" id="menuVMouse">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
@@ -317,6 +324,10 @@
   <div class="rootdlg-card">
     <div class="rootdlg-title">根路径模式目标</div>
     <input id="rootTarget" type="text" inputmode="url" autocomplete="off" placeholder="如 http://192.168.2.1:5666">
+    <label class="rootdlg-ug" id="rootUGRow">
+      <input id="rootUG" type="checkbox">
+      <span><b>绿联模式</b><i>外网从本入口打开时，自动用面板凭证换 token 跳到绿联应用域。</i></span>
+    </label>
     <div class="rootdlg-actions">
       <button type="button" id="rootCancel">取消</button>
       <button type="button" class="primary" id="rootSave">保存</button>
@@ -324,7 +335,7 @@
   </div>
 </div>
 
-<script src="/js/app.js?v=0231"></script>
+<script src="/js/app.js?v=0233"></script>
 
 </body>
 </html>

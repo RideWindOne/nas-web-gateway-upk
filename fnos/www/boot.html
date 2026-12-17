@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>加载中</title>
+<style>
+  html,body{height:100%;margin:0;background:#0f1115;color:#8b93a1;
+    font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+  .box{height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px}
+  .dot{width:22px;height:22px;border:2px solid #2a2f3a;border-top-color:#3b82f6;border-radius:50%;
+    animation:sp 0.9s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div class="box"><div class="dot"></div><div>正在打开该站点…</div></div>
+<script>
+// 引导页：只做地址归一，然后把整页送到带前缀的地址 /api/p/<seg>/<path>。
+//
+// 为什么不再“等 Service Worker 接管后跳干净路径 /”：
+// 有些被代理的应用（ttyd 终端）在脚本加载时按 location.pathname 一次性拼定
+// WebSocket 地址（[协议, location.host, location.pathname, "ws"].join("")）。
+// 第一帧一旦被换到干净的 "/"，它算出的 ws 就是 /ws（丢掉上游前缀），
+// 之后地址再变也不会重算，连接永远 1006 重连。
+// 所以第一帧就直接落在前缀地址上，页面看到的路径与实际请求路径始终一致。
+(function () {
+  var seg = '';
+  var path = '/';
+  var to = '';
+  try {
+    var q = new URLSearchParams(location.search);
+    seg = q.get('seg') || '';
+    path = q.get('path') || '/';
+    to = q.get('to') || '';
+  } catch (e) { seg = ''; }
+  if (!path || path.charAt(0) !== '/') path = '/' + (path || '');
+
+  // 地址归一：只有一条规则——主机取发起方（seg 里的那台机器），
+  // 端口与协议取目标（to）自己写的。和 app.js 的 resolveURL 同一条规则，
+  // 所以“飞牛点 ONVIF → https://网关:18880”会落到 172.30.3.181:18880，
+  // 而不是应用表里另一台机器的同名端口，也不会直连到没被代理的端口上。
+  function b64u(s) {
+    return btoa(unescape(encodeURIComponent(s)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function unb64u(s) {
+    s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    return decodeURIComponent(escape(atob(s)));
+  }
+  if (to) {
+    try {
+      var t = new URL(to, location.origin);
+      var base = new URL(unb64u(seg).replace(/^d\|/, ''));
+      // 端口跟网关一样，说明上游根本没换端口（飞牛点“相册”给的是
+      // https://网关:网关端口/p），那就用发起方自己的端口。
+      var gwPort = location.port || '';
+      var samePort = !t.port || t.port === gwPort;
+      var hp = samePort ? (base.port ? ':' + base.port : '') : ':' + t.port;
+      // 协议同理：端口没换，说明链接上的 https 只是网关自己的协议，
+      // 目标协议要用发起方的（飞牛是 http）。
+      var proto = samePort ? base.protocol : t.protocol;
+      var nOrigin = proto + '//' + base.hostname + hp;
+      var desktop = /^d\|/.test(unb64u(seg));
+      seg = b64u((desktop ? 'd|' : '') + nOrigin);
+      path = t.pathname + t.search + t.hash;
+    } catch (e) { /* 解析失败就按原 seg 走 */ }
+  }
+
+  // 网关前缀（飞牛 /app/<name>/）：按当前地址推出来
+  var BASE = location.pathname.replace(/\/boot\.html$/, '');
+  if (!seg) { location.replace(BASE + '/'); return; }
+
+  // path 必须带上：飞牛桌面点“相册”打开的是 /p，只跳 "/" 就变成桌面自己了。
+  var pth = String(path || '/');
+  var hi = pth.indexOf('#');
+  var hash = '';
+  if (hi >= 0) { hash = pth.slice(hi); pth = pth.slice(0, hi); }
+  pth = pth.replace(/^\/+/, '');
+  location.replace(BASE + '/api/p/' + seg + '/' + pth + hash);
+})();
+</script>
+</body>
+</html>

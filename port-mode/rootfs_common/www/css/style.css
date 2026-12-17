@@ -202,6 +202,11 @@ body {
 .rootdlg-actions { display: flex; gap: 8px; }
 .rootdlg-actions button { flex: 1; height: 36px; border: 0; border-radius: 10px; font-family: inherit; font-size: 14px; color: var(--text); background: rgba(0,0,0,.05); cursor: pointer; }
 .rootdlg-actions button.primary { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.rootdlg-ug { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.45; color: var(--text); cursor: pointer; }
+/* .rootdlg input 会把所有输入框拉成整行高 38px，勾选框要单独压回去 */
+.rootdlg .rootdlg-ug input { width: 16px; height: 16px; flex: none; margin: 2px 0 0 0; padding: 0; border: 0; border-radius: 4px; background: none; accent-color: var(--accent); }
+.rootdlg-ug b { font-weight: 600; }
+.rootdlg-ug i { display: block; margin-top: 2px; font-style: normal; font-size: 12px; line-height: 1.5; color: var(--muted, #8a8f99); }
 
 /* ---------- 标签栏 ---------- */
 

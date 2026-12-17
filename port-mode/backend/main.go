@@ -50,7 +50,7 @@ func (s *statusRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 // rootAwareAuth：-auth=true 时不是无条件全站鉴权。
-// 配了根路径目标，鉴权只罩导航页（根部要原样直通上游）；
+// 配了根路径目标就整站放行（根部与导航页都交给上游/匿名，方便只填一个根地址的客户端）；
 // 根路径为空，就回到以前那种全站鉴权。
 func rootAwareAuth(a *authStore, rm *RootMode, h http.Handler) http.Handler {
 	if !a.enabled {
@@ -262,6 +262,11 @@ func main() {
 	proxyIfRoot := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if rt := rootMode.Get(); rt != "" {
+				// 前缀应用跳出前缀（未登录跳 /login、/setup 是最常见的两条）：
+				// 根目标没有这个页面时还给应用，别让它 404。
+				if rootMode.escapePrefix(w, r) {
+					return
+				}
 				serveRootPlain(w, r, rt)
 				return
 			}
@@ -332,6 +337,17 @@ func main() {
 	mux.HandleFunc("/api/__nwg/fav", uiAuth(store.FavHandler()))
 	mux.HandleFunc("/api/__nwg/apps", uiAuth(store.AppsHandler()))
 	mux.HandleFunc("/api/__nwg/info", infoHandler(*auth))
+	// 绿联面板凭证 / token 跳板。
+	// /t/<key> 必须免登录：使用者打开它时还停在绿联登录墙外面，没有本应用的会话；
+	// key 本身就是口令（首启随机生成，落在 dataDir/ugtoken.key），所以不能外泄。
+	// 它只做一次 302，走的是直连端口那条慢链路，几十字节的响应，慢也不影响体验。
+	ugtok := NewUGToken(*dataDir, strconv.Itoa(*port), "")
+	mux.HandleFunc("/t/", ugtok.RedirectHandler)
+	mux.HandleFunc("/api/__nwg/t/", ugtok.RedirectHandler)
+	mux.HandleFunc("/__ui/ugcred", uiAuth(ugtok.CredHandler))
+	if uiBase != "" {
+		mux.HandleFunc(uiBase+"/__ui/ugcred", uiAuth(ugtok.CredHandler))
+	}
 	// 页面侧的诊断回传：只落日志，不做任何其他用途（排障期临时接口）。
 	mux.HandleFunc("/api/__nwg/err", jsErrHandler)
 	mux.HandleFunc("/api/__nwg/health", healthHandler)
@@ -384,6 +400,27 @@ func main() {
 
 	fs := http.FileServer(http.Dir(*wwwDir))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 跳板也认 /?__t=<key>：前置反代按路径过滤时，根路径通常是放行的。
+		if k := r.URL.Query().Get("__t"); k != "" {
+			ugtok.redirect(w, r, k)
+			return
+		}
+		// 绿联模式：外网从直连入口（受运营商限速的那条）进来时，先换一个 token
+		// 302 到绿联应用域，拿到 cookie 再回来走根目标。只对页面级导航生效，
+		// 避免把 /api/… 这类请求也跳走。
+		// 刚从绿联落地页回到 /：把 /t/?to= 记下的目标路径接上去
+		if r.Method == http.MethodGet && r.URL.Path == "/" && hasUGCookie(r) {
+			if to := TakeTo(r); to != "" {
+				http.Redirect(w, r, to, http.StatusFound)
+				return
+			}
+		}
+		if rootMode.UG() && !hasUGCookie(r) && r.Method == http.MethodGet &&
+			strings.Contains(r.Header.Get("Accept"), "text/html") && !isOwnPath(r.URL.Path) {
+			if ugtok.Jump(w, r) {
+				return
+			}
+		}
 		// 导航页入口：根路径模式开启后首页已经被目标占用，改目标地址只能走 /__ui。
 		if r.URL.Path == "/__ui" || r.URL.Path == "/__ui/" {
 			if rootMode.UI() {
@@ -405,6 +442,11 @@ func main() {
 		// 归属时的裸路径（上游登录 302 后的干净地址、ttyd 的 ws 裸地址）会被喂给
 		// 根目标，表现就是"打开 A 应用却弹回根站点的登录页"。
 		if rt := rootMode.Get(); rt != "" && r.URL.Path != "/api/__nwg/root" && !isStaticFile(*wwwDir, r.URL.Path) && !ownedByPrefix(r) {
+			// 前缀应用把地址清成 "/" 之后又跳到裸路径（典型是未登录跳 /login）：
+			// 根目标没有这个页面时还给应用，不要让它变成 404。
+			if rootMode.escapePrefix(w, r) {
+				return
+			}
 			serveRootPlain(w, r, rt)
 			return
 		}
@@ -636,4 +678,19 @@ func ownedByPrefix(r *http.Request) bool {
 		return true
 	}
 	return segFromReferer(r) != ""
+}
+
+// isOwnPath 标出网关自己的页面与接口：这些路径在绿联模式下也必须留在本机，
+// 否则连设置页、跳板、静态资源都会被 302 到绿联应用域去。
+func isOwnPath(p string) bool {
+	switch {
+	case p == "/sw.js", p == "/favicon.ico", p == "/__ui", p == "/login":
+		return true
+	}
+	for _, pre := range []string{"/__ui/", "/api/", "/t/", "/js/", "/css/", "/img/", "/assets/"} {
+		if strings.HasPrefix(p, pre) {
+			return true
+		}
+	}
+	return false
 }

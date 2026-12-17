@@ -73,3 +73,30 @@ https://raw.githubusercontent.com/RideWindOne/kmodloader-upk/main/apps.json
 
 产物命名 `{arch}_nasync_com.ridewind.naswebgateway.port_<版本>.<build>.upk`，
 二进制和 `build_dir/` 已在 `.gitignore` 中排除，成品走 Release。
+
+## 飞牛 fnOS 版（`fnos/`）
+
+同一套代码的第三种安装形态：`fnpack` 打包的 `.fpk`，应用名 `lanbrowser`，桌面入口走飞牛统一网关
+（Unix socket + `/app/lanbrowser` 前缀），同时保留 21010 端口直连。
+
+- `fnos/backend/`：**去绿联版**源码——没有 `ugtoken.go`、没有 `/t/` 换 token 跳板，信任 cookie 由 `NWG_TRUST_COOKIE` 指定、默认不启用
+- `fnos/www/`：同一份前端（绿联「凭证」入口已去掉）
+- `fnos/start.sh`：包内 `app/nwg/start.sh`，`--port 21010 --base /app/lanbrowser --sock <pkg>/app.sock --insecure`
+- 构建与 manifest 字段见 `fnos/README.md`
+
+命名沿革：`naswebgateway` 在 **0.1.0.0197** 改为 `lanbrowser`（桌面入口、网关前缀、数据目录随之变化，应用中心视为新应用，需重新安装）。绿联 UPK 的 `app_id` 不换，仍是 `com.ridewind.naswebgateway`，改名不换 id 才能增量升级。
+
+## 反向代理的已知红线（0.1.0.0198 / 273 起）
+
+上游对一次页面导航回 `3xx` 且 **body 长度为 0** 时（Unraid 登录成功 `302 → /Main` 就是），文档注入分支把 body 读走并 `Close` 之后不再回写，`ReverseProxy` 随后去读已关闭的 body，日志里是 `http: read on closed response body`，连接被 abort，外层代理合成纯文本 500 `failed to forward request`；刷新一次就正常，因为第二次已经是登录后页面。
+
+修法在 `proxy2.go` 的文档注入分支：`rerr != nil || len(body) == 0 || isRedirectCode(status)` 一律重新挂回 `resp.Body` 并同步 `Content-Length`，且不再往 3xx 响应体注入 HTML。Docker 镜像、绿联 upk、飞牛 fpk 三套产物都包含该修复。
+
+## 目录与产物对应
+
+| 目录 | 对应产物 |
+|---|---|
+| `port-mode/` | 绿联 upk（含 SSO / 换 token），`com.ridewind.naswebgateway` |
+| `fnos/` | 飞牛 fpk，应用名 `lanbrowser` / `lanbrowserport` |
+| `backend/`、`rootfs_*` | 最早的 0174 版结构，仅作历史留档，不再出包 |
+

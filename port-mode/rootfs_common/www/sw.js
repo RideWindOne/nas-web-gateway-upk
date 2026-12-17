@@ -130,14 +130,28 @@ self.addEventListener('fetch', (e) => {
   if (PREFIX && u.pathname.indexOf(PREFIX + '/') === 0) {
     u.pathname = u.pathname.slice(PREFIX.length) || '/';
   }
-  // 已经带前缀的请求直通后端
-  if (u.pathname.indexOf('/api/p/') === 0 || u.pathname.indexOf('/__p/') === 0) return;
+  // 已经带前缀的请求直通后端。
+  // 但"顶层打开应用"（导航页 mode=top / 绿联卡片）首帧直接就是 /api/p/<seg>/，
+  // 这条直通会绕过下面的归属登记，于是这个窗口从此没有绑定：应用把地址清成
+  // "/" 后自己跳 /login 时，SW 认不出它是谁，裸路径落到网关；根路径模式下
+  // 又被根目标吞掉，表现就是"点应用进去 404"。
+  // 所以文档级请求先补一次 clientId → seg 的绑定（一个窗口一份，不共享）。
+  if (u.pathname.indexOf('/api/p/') === 0 || u.pathname.indexOf('/__p/') === 0) {
+    if (req.mode === 'navigate' || req.destination === 'document' || req.destination === 'iframe') {
+      const m = u.pathname.match(/^\/api\/p\/([A-Za-z0-9_-]+)/);
+      if (m) remember(m[1], e);
+    }
+    return;
+  }
   // 注入到上游页面里的"控制面"脚本/上报：必须由网关自己回答，
   // 否则会跟着上游一起 404。这是网关唯一的保留路径，不含任何应用名。
   if (GW_CONTROL.has(u.pathname)) return;
   // 绿联拿到 onceToken 后要回调 /api/ugreen/auth 换 ugreen-proxy-token，
   // 这条必须由网关自己回答；当成上游路径转发只会 404、面板拿不到身份。
   if (u.pathname.indexOf('/api/ugreen/') === 0) return;
+  // 绿联 token 跳板：/t/<key> 和 /?__t=<key> 都是一次性 302，不属于任何上游，
+  // 也不能被记进"路径→上游"的归属表（记进去之后这条路径就再也回不到网关）。
+  if (u.pathname.indexOf('/t/') === 0 || u.searchParams.has('__t')) return;
   // 根路径模式的导航页：它和某个上游共用同一个 origin，之前打开过应用的 client
   // 还绑着上游。若不清掉这个归属，导航页自己发的 /api/__nwg/apps、/api/__nwg/history 会被
   // 当成上游路径转发出去，界面一片空白、所有按钮都像"没反应"。
@@ -260,6 +274,12 @@ async function handle(req, u, e) {
     seg = await dbGet('p:' + u.pathname);
   }
   if (!seg) seg = segOf(req.referrer);
+  // 地址栏直接敲根路径（新标签、收藏夹、从别的站点点进来）：这一刻谁都认不出归属，
+  // 也绝不能拿"最近一次上游"去顶包——根路径模式的落地、绿联模式换 token 的 302
+  // 全在服务端这一条上。以前只有 /api/p/ 直通绕过登记，LAST 常年是空的，所以没暴露；
+  // 现在打开过应用就会写 LAST，/ 会被改写到那个应用上，绿联跳转就再也触发不了。
+  if (!seg && u.pathname === '/' && req.mode === 'navigate') return fetch(req);
+
   // 上游页面里 target=_blank 链接、window.open 出来的新标签：新 clientId 没有绑定，
   // Referer 也是网关域名下的路径（不含前缀）。只有靠"最近一次代理的上游"兜底，
   // 否则这条请求会被当成网关自己的路径，直接 404 / 或落到上游空白页。
